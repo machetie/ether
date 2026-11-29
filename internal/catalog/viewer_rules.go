@@ -322,6 +322,12 @@ func (c *Catalog) undecided(f *libraryfilter.Filter, t *core.Title) bool {
 	if f.Passive() || f.Decidable(t) {
 		return false
 	}
+	// Plugin titles (music artists, books) carry no catalogue facts such as
+	// country, so catalogue hide rules can never decide them; failing closed
+	// here hid every plugin artist from library-restricted viewers.
+	if t != nil && t.Key.IsPluginKey() {
+		return false
+	}
 	var detail int
 	err := c.db.QueryRowContext(context.Background(), `SELECT detail FROM catalog_titles WHERE key=?`, int64(t.Key)).Scan(&detail)
 	return err != nil || detail == 0
