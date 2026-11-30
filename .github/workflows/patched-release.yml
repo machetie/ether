@@ -4,7 +4,7 @@ name: Patched release (upstream + PR 950)
 # (plugin artists hidden from library-restricted viewers / Plex friends) and
 # publishes it here as release v<ver>-pr950 with a repacked linux amd64 .deb.
 # ether-autoupdate on prox2 reads this repo's stable.json feed.
-# Stops building on its own once #950 is merged upstream.
+# Publishes nothing for a tag that already contains #950 (PR merged and released).
 
 on:
   schedule:
@@ -43,11 +43,6 @@ jobs:
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
-          merged=$(gh api "repos/$UPSTREAM/pulls/$PR" --jq .merged)
-          if [ "$merged" = "true" ]; then
-            echo "::notice::PR #$PR is merged upstream; patched builds are no longer needed."
-            echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
-          fi
           tag=${IN_TAG:-$(gh release view -R "$UPSTREAM" --json tagName --jq .tagName)}
           pub=$(gh release view "$tag" -R "$UPSTREAM" --json publishedAt --jq .publishedAt)
           ver=${tag#v}
@@ -61,7 +56,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Check out upstream tag
-        if: steps.plan.outputs.build == 'true'
+        if: steps.plan.outputs.build == 'true' && steps.patch.outputs.needed != 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.UPSTREAM }}
@@ -71,7 +66,7 @@ jobs:
           path: src
 
       - name: Apply PR 950
-        if: steps.plan.outputs.build == 'true'
+        if: steps.plan.outputs.build == 'true' && steps.patch.outputs.needed != 'false'
         id: patch
         working-directory: src
         run: |
@@ -93,26 +88,31 @@ jobs:
             fi
           done
           git log --oneline -n 3
+          if [ "$(git rev-parse HEAD)" = "$(git rev-parse "${{ steps.plan.outputs.tag }}^{commit}")" ]; then
+            echo "::notice::${{ steps.plan.outputs.tag }} already contains PR #$PR; no patched build needed."
+            echo "needed=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "needed=true" >> "$GITHUB_OUTPUT"
           echo "commit=$(git rev-parse --short=9 HEAD)" >> "$GITHUB_OUTPUT"
           echo "prcommits=$(echo $commits | tr ' ' ',')" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        if: steps.plan.outputs.build == 'true'
+        if: steps.plan.outputs.build == 'true' && steps.patch.outputs.needed != 'false'
         with:
           go-version-file: src/go.mod
           cache: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: steps.plan.outputs.build == 'true'
+        if: steps.plan.outputs.build == 'true' && steps.patch.outputs.needed != 'false'
         with:
           version: 10
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: steps.plan.outputs.build == 'true'
+        if: steps.plan.outputs.build == 'true' && steps.patch.outputs.needed != 'false'
         with:
           node-version: 22
           package-manager-cache: false
 
       - name: Test the patched package
-        if: steps.plan.outputs.build == 'true'
+        if: steps.plan.outputs.build == 'true' && steps.patch.outputs.needed != 'false'
         working-directory: src
         env:
           CGO_ENABLED: "0"
@@ -121,7 +121,7 @@ jobs:
         run: go test ./internal/catalog/... ./internal/libraryfilter/...
 
       - name: Build web console and binary
-        if: steps.plan.outputs.build == 'true'
+        if: steps.plan.outputs.build == 'true' && steps.patch.outputs.needed != 'false'
         working-directory: src
         env:
           CGO_ENABLED: "0"
@@ -138,7 +138,7 @@ jobs:
           ../ether-linux-amd64 version | grep -qF "${VER}+pr${PR}"
 
       - name: Repack the official .deb with the patched binary
-        if: steps.plan.outputs.build == 'true'
+        if: steps.plan.outputs.build == 'true' && steps.patch.outputs.needed != 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VER: ${{ steps.plan.outputs.ver }}
@@ -162,7 +162,7 @@ jobs:
           echo "deb=$deb" >> "$GITHUB_ENV"
 
       - name: Publish release
-        if: steps.plan.outputs.build == 'true'
+        if: steps.plan.outputs.build == 'true' && steps.patch.outputs.needed != 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VER: ${{ steps.plan.outputs.ver }}
@@ -182,7 +182,7 @@ jobs:
           Upstream [Ether $TAG](https://github.com/$UPSTREAM/releases/tag/$TAG) with [PR #$PR](https://github.com/$UPSTREAM/pull/$PR) applied (PR commits: $PRCOMMITS; build commit $COMMIT, not pushed here).
 
           Linux amd64 only. The .deb is the official one with \`/usr/lib/ether/ether\` replaced and the package version set to \`${VER}+pr${PR}\`.
-          Built by this repo's \`patched-release\` workflow; it stops once #$PR is merged upstream.
+          Built by this repo's \`patched-release\` workflow; it builds nothing for a tag that already contains #$PR.
           EOF
           if gh release view "$OUT" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$OUT" -R "$GITHUB_REPOSITORY" --clobber "$deb" ether-linux-amd64 checksums.txt stable.json
