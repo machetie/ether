@@ -29,6 +29,7 @@ concurrency:
 env:
   UPSTREAM: braedonsaunders/ether
   PR: "950"
+  PR_FILE: internal/catalog/plugin_undecided_test.go   # file the PR adds
 
 jobs:
   build:
@@ -76,7 +77,13 @@ jobs:
           git fetch -q origin "pull/$PR/head:pr"
           base=$(git merge-base HEAD pr)
           commits=$(git rev-list --reverse --no-merges "$base..pr")
-          [ -n "$commits" ] || { echo "::error::PR #$PR has no commits to apply"; exit 1; }
+          # Upstream closed #950 and ships it from a release branch, so "already in the release" shows up as:
+          # the file the PR adds is in the tag, or the tag already has every PR commit. Same test as
+          # has_pr in ether-autoupdate on prox2, which then installs the stock release.
+          if [ -e "$PR_FILE" ] || [ -z "$commits" ]; then
+            echo "::notice::${{ steps.plan.outputs.tag }} already contains PR #$PR; no patched build needed."
+            echo "needed=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           for c in $commits; do
             if ! git cherry-pick "$c"; then
               if git diff --cached --quiet && git diff --quiet; then
