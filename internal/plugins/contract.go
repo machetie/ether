@@ -674,6 +674,10 @@ type MediaKindMeta struct {
 	// instrumental, source; 404 when it has none). Ether asks once per item
 	// when a viewer opens the lyrics, never ahead of use.
 	Lyrics bool `json:"lyrics,omitempty"`
+	// Prewarm: Ether tells the plugin when a viewer opens an album of this
+	// music kind, so it can look for sources before anyone presses play. Off
+	// unless declared.
+	Prewarm *KindPrewarmDecl `json:"prewarm,omitempty"`
 }
 
 // MaxKindLibraryTabs is the maximum number of declared sub-tabs per kind library.
@@ -1200,6 +1204,15 @@ type KindImportDecl struct {
 	Links []string `json:"links,omitempty"`
 	// Identify: the plugin answers /identify, which file imports need.
 	Identify bool `json:"identify,omitempty"`
+}
+
+// KindPrewarmDecl opts a music kind into the album-open warm-up call. When a
+// viewer lists the tracks of an album, Ether posts {libraryKey, item} (the first
+// track, as in /resolve) to Route in the background, at most once per album per
+// 10 minutes, and ignores the answer.
+type KindPrewarmDecl struct {
+	// Route is the plugin route to call; it must be under /ether/job/.
+	Route string `json:"route"`
 }
 
 // KindRelatedDecl names which relation purposes a kind's plugin answers.

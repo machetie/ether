@@ -1633,6 +1633,14 @@
                     },
                     "type": "object"
                   },
+                  "prewarm": {
+                    "properties": {
+                      "route": {
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  },
                   "related": {
                     "properties": {
                       "continuation": {

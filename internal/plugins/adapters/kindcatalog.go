@@ -114,6 +114,8 @@ type KindCatalog struct {
 	hydrateMu       sync.Mutex
 	hydrateInflight map[string]*containerHydrateCall
 	hydrateSems     map[string]chan struct{}
+
+	prewarm kindPrewarmer
 }
 
 var (
@@ -1642,6 +1644,9 @@ func (c *KindCatalog) ChildrenQuery(ctx context.Context, parent core.RatingKey, 
 					return experience.PluginBrowsePage{Items: []core.Title{flatAlbumIncarnation(self[0])}, Total: 1, TotalExact: true}, nil
 				}
 			}
+		}
+		if cursor == "" && !filtering && q.ChildScanLimit == 0 {
+			c.maybePrewarm(ctx, rec, lib, parentItem, page.Items)
 		}
 		return experience.PluginBrowsePage{
 			Items:      c.projectItems(ctx, rec, lib, page.Items),

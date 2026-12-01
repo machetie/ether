@@ -1180,6 +1180,7 @@ query the client sent:
 | `/ether/v1/kinds/{kind}/identify` | Ether matches an imported playlist's tracks (from a link or an M3U/CSV file) to your items, in batches, only when `import.identify` is true | `{tracks}` → `{items, matches: [{index, id?, by?, candidates?}]}`. `items` are stored like live-search results (parents first). One match per track you answered: `id` and `by` (`isrc` or `title`), or `candidates` (external ids) when several releases fit equally, or neither when nothing matched. Leave out tracks you ran out of time for; Ether asks for them again (up to three times). Viewers see matched and unmatched tracks honestly and pick a release for ambiguous ones. 10 s deadline. |
 | `/ether/v1/kinds/{kind}/related` | A viewer opens an item (purpose `similar`), or a queue of the kind's items nears its end (purpose `continuation`), only for purposes declared in `related: {similar, continuation}` | `{item, purpose, limit}` → `{label?, items, order?}`. `items` are stored like live-search results (send any parents a playable item needs); `order` names the external ids to show, in order (default: items at the same level for `similar`, playable items for `continuation`). One call per item and purpose at a time; answers are remembered for six hours (empty ones for one). `similar` becomes the item's detail row (Vela `GET /rows?placement=detail`); `continuation` is Vela `GET /titles/{id}/continuation` (autoplay). |
 | `/ether/v1/kinds/{kind}/lyrics` | A viewer opens a playable item's lyrics, only when the kind declares `lyrics: true` | `{item}` (the stored item, with `hints` and `fields`) → `{syncedLyrics?, plainLyrics?, instrumental?, source?, lines?}`; `syncedLyrics` is LRC (`[mm:ss.xx] words`; enhanced `<mm:ss.xx>word` stamps give word timing). `lines` (optional, used instead of `syncedLyrics`) are structured `{startMs, endMs?, text, words?: [{startMs, endMs?, text}], translation?, romanization?}` for providers with per-word timing, translations or romanization; Vela receives them on `GET /titles/{id}/lyrics` (`features.lyrics.words`/`romanization`). Answer 404 when there are none. Never called ahead of use; Ether remembers answers for a day and misses for six hours, and serves them to every client (Vela `GET /titles/{id}/lyrics`). |
+| the `prewarm.route` you declare (under `/ether/job/`) | A viewer lists the tracks of a music album of the kind, only when the kind declares `prewarm: {route}` and `media` is `music`. Off unless declared | The same body as `/resolve` for the album's first track: `{libraryKey, item}` (the item's `parentId` names the album). Sent in the background, so it counts as a warm-up call (unattended searches, the daily background allowance) and runs in a job lane; the viewer's request never waits for it, and the answer is ignored. At most one call per album per 10 minutes, at most 2 in flight (extra ones are dropped), 90 s deadline. A plugin may use it to look for sources ahead of the first play. |
 | `/ether/v1/kinds/{kind}/live` | Viewer or owner opens a `kind: "live"` tab | `{tab?, q?, filter?, cursor?, limit?}` → `{items:[{id, title, subtitle?, badge?, viewers?, tags?, thumb?, live?}], filters?:[{key, label}], nextCursor?}`. Cached briefly (~45s); 10s interactive budget. |
 | `/ether/v1/kinds/{kind}/live/resolve` | Viewer or owner plays a live item | `{id}` → `{url, headers?, mime?, title?}` (or 404 when offline). Never cached; 5s interactive budget. Ether tunes HLS passthrough/relay directly and reuses the sniffed master manifest across relay fallback (safe for single-use stream tokens). |
 | `/ether/v1/kinds/{kind}/resolve` | A viewer presses play | `{libraryKey, item, partIndex?, source?, client?}` → ordered `sources`. Never called during browse. |
@@ -8494,6 +8495,7 @@ type CommandMeta struct {
 | `related` | `*KindRelatedDecl` | may be omitted (see validation for conditions) | Related: the plugin serves POST /ether/v1/kinds/{kind}/related for its items ({item, purpose, limit} -> {label?, items: KindItem[]}): "similar" for a detail row (an artist's "Fans also like"), "continuation" for what plays after a queue ends (radio). Items are stored like live search results. Asked when a viewer opens the item or nears a queue's end. |
 | `import` | `*KindImportDecl` | may be omitted (see validation for conditions) | Import: the plugin turns playlist links into track lists (POST /ether/v1/kinds/{kind}/import, for the sites named in links) and finds its own items for described tracks (POST .../identify), so viewers can import playlists from a link or an M3U/CSV file. |
 | `lyrics` | `bool` | may be omitted (see validation for conditions) | Lyrics: the plugin serves POST /ether/v1/kinds/{kind}/lyrics for its playable items ({"item": KindItem} → syncedLyrics (LRC), plainLyrics, instrumental, source; 404 when it has none). Ether asks once per item when a viewer opens the lyrics, never ahead of use. |
+| `prewarm` | `*KindPrewarmDecl` | may be omitted (see validation for conditions) | Prewarm: Ether tells the plugin when a viewer opens an album of this music kind, so it can look for sources before anyone presses play. Off unless declared. |
 
 
 ## Source: internal/plugins/contract.go#MediaKindMeta
@@ -8530,6 +8532,10 @@ type MediaKindMeta struct {
 	// instrumental, source; 404 when it has none). Ether asks once per item
 	// when a viewer opens the lyrics, never ahead of use.
 	Lyrics bool `json:"lyrics,omitempty"`
+	// Prewarm: Ether tells the plugin when a viewer opens an album of this
+	// music kind, so it can look for sources before anyone presses play. Off
+	// unless declared.
+	Prewarm *KindPrewarmDecl `json:"prewarm,omitempty"`
 }
 ``````
 
@@ -9396,6 +9402,26 @@ type KindImportDecl struct {
 	Links []string `json:"links,omitempty"`
 	// Identify: the plugin answers /identify, which file imports need.
 	Identify bool `json:"identify,omitempty"`
+}
+``````
+
+## Source: internal/plugins/contract.go#KindPrewarmDecl.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+| `route` | `string` | emitted (validation may require a value) | Route is the plugin route to call; it must be under /ether/job/. |
+
+
+## Source: internal/plugins/contract.go#KindPrewarmDecl
+
+``````
+// KindPrewarmDecl opts a music kind into the album-open warm-up call. When a
+// viewer lists the tracks of an album, Ether posts {libraryKey, item} (the first
+// track, as in /resolve) to Route in the background, at most once per album per
+// 10 minutes, and ignores the answer.
+type KindPrewarmDecl struct {
+	// Route is the plugin route to call; it must be under /ether/job/.
+	Route string `json:"route"`
 }
 ``````
 
@@ -29983,6 +30009,14 @@ func validateMediaKind(m Manifest, k MediaKindMeta, base string, hasProvider boo
 	if k.Media != "" && !core.ValidMediaClass(k.Media) {
 		add(base+".media", "must be video, music, audiobook, book, podcast or photo")
 	}
+	if k.Prewarm != nil {
+		if !strings.HasPrefix(k.Prewarm.Route, "/ether/job/") || len(k.Prewarm.Route) > 120 || strings.ContainsAny(k.Prewarm.Route, "?#") {
+			add(base+".prewarm.route", "must be a plugin job route under /ether/job/")
+		}
+		if k.Media != string(core.MediaClassMusic) {
+			add(base+".prewarm", "is only available for music kinds")
+		}
+	}
 	if !k.Library.IsZero() {
 		label(base+".library.name", k.Library.Name, 60)
 		if k.Library.Icon != "" && !ValidAdapterIconPath(k.Library.Icon) {
@@ -41287,6 +41321,8 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 | `ether.contributes.mediaKinds[].present.xtream` | `object` | false | {} |
 | `ether.contributes.mediaKinds[].present.xtream.category` | `string` | false | {} |
 | `ether.contributes.mediaKinds[].present.xtream.default` | `boolean` | false | {} |
+| `ether.contributes.mediaKinds[].prewarm` | `object` | false | {} |
+| `ether.contributes.mediaKinds[].prewarm.route` | `string` | false | {} |
 | `ether.contributes.mediaKinds[].related` | `object` | false | {} |
 | `ether.contributes.mediaKinds[].related.continuation` | `boolean` | false | {} |
 | `ether.contributes.mediaKinds[].related.similar` | `boolean` | false | {} |
@@ -43049,6 +43085,14 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                           }
                         },
                         "type": "object"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "prewarm": {
+                    "properties": {
+                      "route": {
+                        "type": "string"
                       }
                     },
                     "type": "object"

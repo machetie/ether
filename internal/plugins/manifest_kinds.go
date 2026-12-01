@@ -179,6 +179,14 @@ func validateMediaKind(m Manifest, k MediaKindMeta, base string, hasProvider boo
 	if k.Media != "" && !core.ValidMediaClass(k.Media) {
 		add(base+".media", "must be video, music, audiobook, book, podcast or photo")
 	}
+	if k.Prewarm != nil {
+		if !strings.HasPrefix(k.Prewarm.Route, "/ether/job/") || len(k.Prewarm.Route) > 120 || strings.ContainsAny(k.Prewarm.Route, "?#") {
+			add(base+".prewarm.route", "must be a plugin job route under /ether/job/")
+		}
+		if k.Media != string(core.MediaClassMusic) {
+			add(base+".prewarm", "is only available for music kinds")
+		}
+	}
 	if !k.Library.IsZero() {
 		label(base+".library.name", k.Library.Name, 60)
 		if k.Library.Icon != "" && !ValidAdapterIconPath(k.Library.Icon) {
