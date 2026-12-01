@@ -44,6 +44,10 @@ func (c *KindCatalog) maybePrewarm(ctx context.Context, rec pluginitems.KindReco
 	if c == nil || decl == nil || len(children) == 0 || parent.Playable {
 		return
 	}
+	// A viewer with a rating cap or section limits does not start warm-up work.
+	if core.CatalogViewerRestricted(ctx) {
+		return
+	}
 	class, role := pluginitems.ResolveMediaClassAndRole(parent.Level, rec.Decl, lib.Present)
 	if class != core.MediaClassMusic || role != core.MediaRoleAlbum {
 		return
@@ -59,10 +63,10 @@ func (c *KindCatalog) maybePrewarm(ctx context.Context, rec pluginitems.KindReco
 		}
 		call = c.mgr.Call
 	}
-	c.prewarm.start(ctx, rec.PluginID, decl.Route, lib.Key, parent.Ref, first, call)
+	c.prewarm.start(c.syncCtx, rec.PluginID, decl.Route, lib.Key, parent.Ref, first, call)
 }
 
-func (p *kindPrewarmer) start(ctx context.Context, pluginID, route, libraryKey string, album core.ItemRef, track core.KindItem, call func(context.Context, string, plugins.Request) (plugins.Response, error)) {
+func (p *kindPrewarmer) start(parent context.Context, pluginID, route, libraryKey string, album core.ItemRef, track core.KindItem, call func(context.Context, string, plugins.Request) (plugins.Response, error)) {
 	body, err := json.Marshal(core.KindResolveRequest{LibraryKey: libraryKey, Item: track})
 	if err != nil {
 		return
@@ -99,10 +103,15 @@ func (p *kindPrewarmer) start(ctx context.Context, pluginID, route, libraryKey s
 	p.running++
 	p.mu.Unlock()
 
-	// The call outlives the viewer's request, which may end first.
-	bg := plugins.WithBackgroundCall(context.WithoutCancel(ctx))
+	// The call outlives the viewer's request but follows shutdown: it hangs
+	// off the catalog's long-lived context and carries no viewer or client.
+	if parent == nil {
+		parent = context.Background()
+	}
+	bg := plugins.WithBackgroundCall(parent)
 	go func() {
 		defer func() {
+			_ = recover() // a failing warm-up must never take the server down
 			p.mu.Lock()
 			p.running--
 			p.mu.Unlock()
