@@ -256,6 +256,13 @@ type SourceQuery struct {
 	SkipProbe bool `json:"skipProbe,omitempty"`
 	// ArchiveFile lists members of this exact outer file in a cached release.
 	ArchiveFile string `json:"archiveFile,omitempty"`
+
+	// Detach (release_files, Usenet releases only) starts the listing, or joins
+	// one already running, and answers at once with Started set instead of
+	// waiting for the files. A later release_files call for the same release
+	// joins the listing or reads the cache. Older hosts ignore the field and
+	// answer with the full listing.
+	Detach bool `json:"detach,omitempty"`
 }
 
 // Per-indexer search outcome status values reported in IndexerSearchStatus.Status.
@@ -351,6 +358,9 @@ type SourceResolveResult struct {
 	// content probe (SkipProbe was honoured). Absent means the probe ran or
 	// the host does not support SkipProbe.
 	ProbeSkipped bool `json:"probeSkipped,omitempty"`
+	// Started reports that a detached release_files listing is running and no
+	// files are returned yet.
+	Started bool `json:"started,omitempty"`
 }
 
 // MarshalJSON emits the debrid policy or the candidate response envelope.
@@ -373,12 +383,14 @@ func (r SourceResolveResult) MarshalJSON() ([]byte, error) {
 		SearchID     string                 `json:"searchId,omitempty"`
 		Done         *bool                  `json:"done,omitempty"`
 		ProbeSkipped bool                   `json:"probeSkipped,omitempty"`
+		Started      bool                   `json:"started,omitempty"`
 	}{
 		Candidates:   cands,
 		CachedOnly:   r.CachedOnly,
 		SearchID:     r.SearchID,
 		Done:         r.Done,
 		ProbeSkipped: r.ProbeSkipped,
+		Started:      r.Started,
 	}
 	if r.Indexers != nil {
 		s := r.Indexers

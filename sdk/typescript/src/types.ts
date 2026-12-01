@@ -1243,6 +1243,9 @@ export interface SourceQuery {
   skipProbe?: boolean;
   /** release_files for cached debrid releases: inspect members of this exact outer file. */
   archiveFile?: string;
+
+  /** release_files for a Usenet release: start (or join) the listing and answer at once with `started: true` instead of waiting. A later release_files call for the same release joins the listing or reads the cache. Hosts without this field ignore it and answer with the full listing. */
+  detach?: boolean;
 }
 
 export type IndexerSearchState = "answered" | "pending" | "timed_out" | "skipped" | "error";
@@ -1295,6 +1298,8 @@ export interface SourceResolveResult {
   done?: boolean;
   /** True when a skipProbe:true release_files listing ran without the content probe. Absent means the probe ran or the host does not support skipProbe. */
   probeSkipped?: boolean;
+  /** True when a detach:true release_files listing is running and no files are returned yet. */
+  started?: boolean;
 }
 
 /** One non-directory file inside an archive (RAR, 7z, ZIP) from a release_files query. */

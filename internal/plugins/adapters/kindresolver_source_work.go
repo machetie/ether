@@ -2,12 +2,14 @@ package adapters
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
 const (
@@ -16,6 +18,10 @@ const (
 	releaseFilesCacheTTL        = 15 * time.Minute
 	maxSourceHandoffEntries     = 128
 	sourceHandoffTTL            = 60 * time.Second
+
+	// maxDetachedListingsPerPlugin bounds the release_files listings one
+	// plugin may start with detach:true at a time.
+	maxDetachedListingsPerPlugin = 3
 
 	resolvePrepareBudget       = 90 * time.Second
 	resolveProgressIdleTTL     = 2 * time.Minute
@@ -74,6 +80,20 @@ func (r *KindResolver) runDetachedSourceFlight(
 	fn func(workCtx context.Context) (any, error),
 	onAbandonedDone func(res any),
 ) (res any, joined bool, err error) {
+	return r.runSourceFlight(ctx, flightKey, timeout, fn, onAbandonedDone, true)
+}
+
+// runSourceFlight is runDetachedSourceFlight with a choice of waiting. With
+// wait false it registers or joins the flight and returns at once, without a
+// result; the flight runs to its timeout on its own.
+func (r *KindResolver) runSourceFlight(
+	ctx context.Context,
+	flightKey string,
+	timeout time.Duration,
+	fn func(workCtx context.Context) (any, error),
+	onAbandonedDone func(res any),
+	wait bool,
+) (res any, joined bool, err error) {
 	if r == nil {
 		return nil, false, core.ErrNotAvailable
 	}
@@ -91,6 +111,9 @@ func (r *KindResolver) runDetachedSourceFlight(
 		}
 		if len(r.sourceFlights) >= maxSourceWorkFlights {
 			r.sourceFlightMu.Unlock()
+			if !wait {
+				return nil, false, &plugins.RateLimitError{Message: "too many source listings in flight"}
+			}
 			wctx, cancel := withHardTimeout(ctx, timeout)
 			defer cancel()
 			out, ferr := fn(wctx)
@@ -140,6 +163,10 @@ func (r *KindResolver) runDetachedSourceFlight(
 		}()
 	}
 	r.sourceFlightMu.Unlock()
+
+	if !wait {
+		return nil, exists, nil
+	}
 
 	select {
 	case <-fl.done:
@@ -443,4 +470,58 @@ func (r *KindResolver) clearPluginResolveProgress(pluginID string) {
 		}
 	}
 	r.progressMu.Unlock()
+}
+
+// errReleaseFilesStarted is returned by a detached release_files call whose
+// listing is now running; ResolveSources answers it with no candidates and
+// ResolveSourcesWithResult with Started set.
+var errReleaseFilesStarted = errors.New("kindresolver: release listing started")
+
+// startDetachedReleaseFiles starts (or joins) the release_files flight for
+// workKey and returns errReleaseFilesStarted without waiting for it. A plugin
+// may start at most maxDetachedListingsPerPlugin new listings at a time; a
+// call that only joins a running listing is free.
+func (r *KindResolver) startDetachedReleaseFiles(
+	ctx context.Context,
+	pluginID string,
+	workKey string,
+	list func(workCtx context.Context) (any, error),
+) error {
+	r.sourceFlightMu.Lock()
+	_, running := r.sourceFlights[workKey]
+	if running {
+		r.sourceFlightMu.Unlock()
+		return errReleaseFilesStarted
+	}
+	if r.detachedListings[pluginID] >= maxDetachedListingsPerPlugin {
+		r.sourceFlightMu.Unlock()
+		return &plugins.RateLimitError{
+			Message: fmt.Sprintf("at most %d detached release_files listings per plugin at a time", maxDetachedListingsPerPlugin),
+		}
+	}
+	if r.detachedListings == nil {
+		r.detachedListings = make(map[string]int)
+	}
+	r.detachedListings[pluginID]++
+	r.sourceFlightMu.Unlock()
+
+	release := func() {
+		r.sourceFlightMu.Lock()
+		if r.detachedListings[pluginID]--; r.detachedListings[pluginID] <= 0 {
+			delete(r.detachedListings, pluginID)
+		}
+		r.sourceFlightMu.Unlock()
+	}
+	_, joined, err := r.runSourceFlight(ctx, workKey, sourceReleaseFilesTimeout, func(workCtx context.Context) (any, error) {
+		defer release()
+		return list(workCtx)
+	}, nil, false)
+	if joined || err != nil {
+		// No new flight runs list, so nothing else gives the slot back.
+		release()
+	}
+	if err != nil {
+		return err
+	}
+	return errReleaseFilesStarted
 }

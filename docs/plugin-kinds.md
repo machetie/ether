@@ -794,6 +794,19 @@ cached separately: a later `release_files` call without `skipProbe` runs the
 full listing rather than reading it. Torrent and plugin-release candidates
 ignore `skipProbe`.
 
+A hosted plugin cannot run two host calls at once, so a Usenet `release_files`
+call can carry `detach: true` to start the listing without waiting for it. Ether
+starts the listing (or joins one already running for the same release) and
+answers at once with `{candidates: [], started: true}`. A later `release_files`
+call for the same release, with or without `detach`, joins the running listing
+or reads the 15 minute listing cache, so a plugin can start a few listings and
+then collect them. When the listing is already cached the detached call answers
+with the files and no `started`. A plugin may start at most 3 new detached
+listings at a time; the next call fails with a rate-limit error until one
+finishes. An Ether that does not know `detach` ignores it and waits for the
+files, so check for `started` in the answer. Torrent and plugin-release
+candidates ignore `detach` and answer as before.
+
 A candidate with `pluginRelease: {plugin, id}` came from a source plugin's
 category search (below). It has no `infoHash` or `nzbUrl`: hand the candidate
 back to `release_files` (Ether asks the plugin for its files) and return it in

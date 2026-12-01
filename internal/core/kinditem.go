@@ -555,6 +555,13 @@ type SourceQuery struct {
 	// in a cached release. Large archives are read within the plugin's data
 	// grants. The default returns the provider's file list unchanged.
 	ArchiveFile string `json:"archiveFile,omitempty"`
+
+	// Detach (release_files, Usenet releases only) starts the listing, or
+	// joins one already running, and answers at once with Started set instead
+	// of waiting for the files. A later release_files call for the same release
+	// joins the listing or reads the cache. Hosts that do not know the field
+	// ignore it and answer with the full listing.
+	Detach bool `json:"detach,omitempty"`
 	// Stream, when true on indexer_search, starts the indexer fan-out and
 	// returns immediately with a searchId handle to poll via
 	// indexer_search_results or stop via indexer_search_cancel.
@@ -711,6 +718,9 @@ type SourceResolveResult struct {
 	// content probe (SkipProbe was honoured). Absent means the probe ran or
 	// the host does not support SkipProbe.
 	ProbeSkipped bool `json:"probeSkipped,omitempty"`
+	// Started reports that a detached release_files listing is running and no
+	// files are returned yet.
+	Started bool `json:"started,omitempty"`
 }
 
 // MarshalJSON emits the debrid policy by itself for the debrid query.
@@ -735,12 +745,14 @@ func (r SourceResolveResult) MarshalJSON() ([]byte, error) {
 		SearchID     string                 `json:"searchId,omitempty"`
 		Done         *bool                  `json:"done,omitempty"`
 		ProbeSkipped bool                   `json:"probeSkipped,omitempty"`
+		Started      bool                   `json:"started,omitempty"`
 	}{
 		Candidates:   cands,
 		CachedOnly:   r.CachedOnly,
 		SearchID:     r.SearchID,
 		Done:         r.Done,
 		ProbeSkipped: r.ProbeSkipped,
+		Started:      r.Started,
 	}
 	if r.Indexers != nil {
 		s := r.Indexers

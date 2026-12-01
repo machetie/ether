@@ -229,6 +229,7 @@ type KindResolver struct {
 	sourceFlights       map[string]*sourceWorkFlight
 	sourceFlightsClosed bool
 	sourceFlightWG      sync.WaitGroup
+	detachedListings    map[string]int // new detached release_files flights per plugin, under sourceFlightMu
 
 	releaseFilesMu    sync.Mutex
 	releaseFilesCache map[string]cachedReleaseFiles
@@ -2398,7 +2399,10 @@ func (r *KindResolver) ResolveSourcesWithResult(ctx context.Context, pluginID st
 		return core.SourceResolveResult{Enabled: &enabled, CachedOnly: &cachedOnly}, nil
 	}
 	ctx, note := withReleaseFilesNote(ctx)
-	cands, err := r.ResolveSources(ctx, pluginID, q)
+	cands, err := r.resolveSources(ctx, pluginID, q)
+	if errors.Is(err, errReleaseFilesStarted) {
+		return core.SourceResolveResult{Candidates: []core.SourceCandidate{}, Started: true}, nil
+	}
 	noteKindSourceFailure(ctx, err)
 	if err != nil {
 		return core.SourceResolveResult{}, err
@@ -2418,6 +2422,14 @@ func (r *KindResolver) ResolveSourcesWithResult(ctx context.Context, pluginID st
 // granted permissions.sources ("search" or "acquire"). Capability and
 // permission checks are enforced upstream in plugins/host_kinds.go.
 func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q core.SourceQuery) ([]core.SourceCandidate, error) {
+	cands, err := r.resolveSources(ctx, pluginID, q)
+	if errors.Is(err, errReleaseFilesStarted) {
+		return []core.SourceCandidate{}, nil
+	}
+	return cands, err
+}
+
+func (r *KindResolver) resolveSources(ctx context.Context, pluginID string, q core.SourceQuery) ([]core.SourceCandidate, error) {
 	if r == nil {
 		return nil, core.ErrNotAvailable
 	}
@@ -2579,9 +2591,7 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 				cand.Files = files
 				return []core.SourceCandidate{r.publicLegacyCandidate(ctx, cand)}, nil
 			}
-			endWork := beginResolveSourceWork(ctx, workKey)
-			defer endWork()
-			raw, _, err := r.runDetachedSourceFlight(ctx, workKey, sourceReleaseFilesTimeout, func(workCtx context.Context) (any, error) {
+			list := func(workCtx context.Context) (any, error) {
 				// Fetching through the originating indexer is the same call
 				// playback makes, so the NZB lands in the vault and playback
 				// does not fetch it again.
@@ -2622,7 +2632,13 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 					r.storeUsenetReleaseFiles(releaseKey, files, stats.ProbeSkipped)
 				}
 				return usenetListing{files: files, probeSkipped: stats.ProbeSkipped}, nil
-			}, nil)
+			}
+			if q.Detach {
+				return nil, r.startDetachedReleaseFiles(ctx, pluginID, workKey, list)
+			}
+			endWork := beginResolveSourceWork(ctx, workKey)
+			defer endWork()
+			raw, _, err := r.runDetachedSourceFlight(ctx, workKey, sourceReleaseFilesTimeout, list, nil)
 			if err != nil {
 				return nil, err
 			}
