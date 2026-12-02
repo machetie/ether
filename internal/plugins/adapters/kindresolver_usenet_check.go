@@ -134,7 +134,7 @@ func (r *KindResolver) completeCachedUsenetCheck(pluginID string, probe bool, ca
 	return hit
 }
 
-func (r *KindResolver) checkUsenetCandidate(ctx context.Context, pluginID string, cand core.SourceCandidate, probe bool) (core.UsenetCheckResult, error) {
+func (r *KindResolver) checkUsenetCandidate(ctx context.Context, pluginID string, cand core.SourceCandidate, probe bool, timeoutMS int) (core.UsenetCheckResult, error) {
 	releaseKey := candidateNZBKey(cand)
 	if releaseKey == "" {
 		return core.UsenetCheckResult{}, fmt.Errorf("kindresolver: usenet_check requires an nzbUrl")
@@ -190,7 +190,9 @@ func (r *KindResolver) checkUsenetCandidate(ctx context.Context, pluginID string
 	endWork := beginResolveSourceWork(ctx, workKey)
 	defer endWork()
 
-	raw, joined, err := r.runDetachedSourceFlight(baseCtx, workKey, timeout, func(workCtx context.Context) (any, error) {
+	// With timeoutMs the wait is capped; on expiry the caller gets a started
+	// answer and the check keeps running for a later call to join.
+	raw, joined, err := r.runDetachedSourceFlightWithin(baseCtx, workKey, timeout, func(workCtx context.Context) (any, error) {
 		checkCtx, cancel := context.WithTimeout(workCtx, usenetCheckTimeout)
 		defer cancel()
 		data, err := r.fetchPluginNZB(checkCtx, rel)
@@ -228,7 +230,7 @@ func (r *KindResolver) checkUsenetCandidate(ctx context.Context, pluginID string
 			res.Probe, res.ProbeError = r.probeCheckedNZB(workCtx, pluginID, cand, probeCand, data)
 		}
 		return res, nil
-	}, nil)
+	}, nil, releaseFilesWaitBudget(ctx, time.Now(), timeoutMS))
 	if err != nil {
 		return core.UsenetCheckResult{}, err
 	}

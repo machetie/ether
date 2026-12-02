@@ -608,6 +608,8 @@ type SourceQuery struct {
 	// 1.5 s, at least 250 ms). When it expires, the answer is Started with no
 	// candidates and the listing keeps running, so a later call with the same
 	// flags joins it. Hosts that do not know this ignore it and wait.
+	// usenet_check treats TimeoutMS the same way: on expiry the answer is
+	// Started with no candidates and the check keeps running.
 	TimeoutMS int `json:"timeoutMs,omitempty"`
 }
 

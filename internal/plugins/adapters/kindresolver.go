@@ -2733,7 +2733,7 @@ func (r *KindResolver) resolveSources(ctx context.Context, pluginID string, q co
 
 	case "usenet_check":
 		cand := r.stripCandidateAuth(usenetCheckCandidate(q))
-		res, err := r.checkUsenetCandidate(ctx, pluginID, cand, q.Probe)
+		res, err := r.checkUsenetCandidate(ctx, pluginID, cand, q.Probe, q.TimeoutMS)
 		if err != nil {
 			return nil, err
 		}
