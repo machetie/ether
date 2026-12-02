@@ -603,6 +603,11 @@ type SourceQuery struct {
 	// slow indexers keep filling the search cache, those indexers are reported
 	// as pending (and listed in top-level pending); indexers that hit the 30 s
 	// ceiling are reported as timed_out. Omit or 0 keeps the 30 s default.
+	// On a Usenet release_files call without Detach, TimeoutMS caps how long
+	// the call waits for the listing (and never past the route deadline minus
+	// 1.5 s, at least 250 ms). When it expires, the answer is Started with no
+	// candidates and the listing keeps running, so a later call with the same
+	// flags joins it. Hosts that do not know this ignore it and wait.
 	TimeoutMS int `json:"timeoutMs,omitempty"`
 }
 
@@ -714,13 +719,14 @@ type SourceResolveResult struct {
 	Pending    []IndexerRef          `json:"pending,omitempty"`
 	SearchID   string                `json:"searchId,omitempty"`
 	Done       *bool                 `json:"done,omitempty"`
+	// Started reports that a release_files listing is running and no files are
+	// returned yet: a detached start, or an attached call whose TimeoutMS
+	// expired first.
+	Started bool `json:"started,omitempty"`
 	// ProbeSkipped reports that a release_files listing ran without the
 	// content probe (SkipProbe was honoured). Absent means the probe ran or
 	// the host does not support SkipProbe.
 	ProbeSkipped bool `json:"probeSkipped,omitempty"`
-	// Started reports that a detached release_files listing is running and no
-	// files are returned yet.
-	Started bool `json:"started,omitempty"`
 }
 
 // MarshalJSON emits the debrid policy by itself for the debrid query.

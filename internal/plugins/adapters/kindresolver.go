@@ -2614,6 +2614,8 @@ func (r *KindResolver) resolveSources(ctx context.Context, pluginID string, q co
 					"probeMs", stats.ProbeDuration.Milliseconds(),
 					"probeSkipped", stats.ProbeSkipped)
 				archiveOK := true
+				scanStart := time.Now()
+				archives, memberCount := 0, 0
 				if lister, ok := r.engine.(interface {
 					ListArchiveMembers(context.Context, []byte) (map[int][]core.ReleaseMember, error)
 				}); ok && lister != nil {
@@ -2624,10 +2626,20 @@ func (r *KindResolver) resolveSources(ctx context.Context, pluginID string, q co
 						for idx, members := range byVol {
 							if idx >= 0 && idx < len(files) {
 								files[idx].Members = members
+								archives++
+								memberCount += len(members)
 							}
 						}
 					}
 				}
+				scanned := time.Now()
+				r.log.Debug("release_files listing done",
+					"release", rel.ID,
+					"memberScanMs", scanned.Sub(scanStart).Milliseconds(),
+					"totalMs", scanned.Sub(start).Milliseconds(),
+					"archives", archives,
+					"members", memberCount,
+					"archiveOK", archiveOK)
 				if archiveOK && workCtx.Err() == nil && len(files) > 0 {
 					r.storeUsenetReleaseFiles(releaseKey, files, stats.ProbeSkipped)
 				}
@@ -2638,7 +2650,10 @@ func (r *KindResolver) resolveSources(ctx context.Context, pluginID string, q co
 			}
 			endWork := beginResolveSourceWork(ctx, workKey)
 			defer endWork()
-			raw, _, err := r.runDetachedSourceFlight(ctx, workKey, sourceReleaseFilesTimeout, list, nil)
+			// With timeoutMs the wait is capped; on expiry the answer is the
+			// same as a detached start and the flight keeps running.
+			raw, _, err := r.runDetachedSourceFlightWithin(ctx, workKey, sourceReleaseFilesTimeout, list, nil,
+				releaseFilesWaitBudget(ctx, time.Now(), q.TimeoutMS))
 			if err != nil {
 				return nil, err
 			}
@@ -4576,6 +4591,29 @@ func (r *KindResolver) openReleaseForSourceWithCategory(ctx context.Context, src
 }
 
 // usenetListing is what a release_files flight hands to its callers.
+// Bounds on an attached release_files wait capped by SourceQuery.TimeoutMS.
+const (
+	releaseFilesWaitMargin = 1500 * time.Millisecond
+	releaseFilesWaitFloor  = 250 * time.Millisecond
+)
+
+// releaseFilesWaitBudget is how long an attached Usenet release_files call may
+// wait for its listing: timeoutMS, but no more than the context deadline minus
+// a 1.5 s margin, and at least 250 ms. It returns 0 (no cap, today's
+// behaviour) when timeoutMS is not positive.
+func releaseFilesWaitBudget(ctx context.Context, now time.Time, timeoutMS int) time.Duration {
+	if timeoutMS <= 0 {
+		return 0
+	}
+	wait := time.Duration(timeoutMS) * time.Millisecond
+	if dl, ok := ctx.Deadline(); ok {
+		if left := dl.Sub(now) - releaseFilesWaitMargin; left < wait {
+			wait = left
+		}
+	}
+	return max(wait, releaseFilesWaitFloor)
+}
+
 type usenetListing struct {
 	files        []core.ReleaseFile
 	probeSkipped bool

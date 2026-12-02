@@ -205,3 +205,121 @@ func TestReleaseFilesWithoutDetachWaits(t *testing.T) {
 		t.Fatalf("plain release_files returned before the listing finished")
 	}
 }
+
+func TestReleaseFilesTimeoutReturnsStartedAndJoins(t *testing.T) {
+	gate := make(chan struct{})
+	calls := &atomic.Int32{}
+	kr, qs := newDetachTestResolver(t, 1, delayedListEngine{calls: calls, gate: gate})
+	ctx := context.Background()
+
+	q := qs[0]
+	q.TimeoutMS = 50
+	start := time.Now()
+	res, err := kr.ResolveSourcesWithResult(ctx, "plug", q)
+	took := time.Since(start)
+	if err != nil || !res.Started || len(res.Candidates) != 0 {
+		t.Fatalf("capped listing = %+v err=%v, want started with no candidates", res, err)
+	}
+	if took < releaseFilesWaitFloor || took > 2*time.Second {
+		t.Fatalf("capped listing took %v, want about the %v floor", took, releaseFilesWaitFloor)
+	}
+
+	// A second capped call joins the running flight and expires again.
+	res, err = kr.ResolveSourcesWithResult(ctx, "plug", q)
+	if err != nil || !res.Started {
+		t.Fatalf("second capped listing = %+v err=%v, want started", res, err)
+	}
+
+	// An uncapped call with the same flags joins the same flight and gets
+	// the files once it finishes; the listing ran once.
+	done := make(chan core.SourceResolveResult, 1)
+	go func() {
+		r, _ := kr.ResolveSourcesWithResult(ctx, "plug", qs[0])
+		done <- r
+	}()
+	close(gate)
+	select {
+	case r := <-done:
+		if r.Started || len(r.Candidates) != 1 || len(r.Candidates[0].Files) != 1 {
+			t.Fatalf("joined call = %+v, want the files", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("joined call did not finish")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("engine listed %d times, want 1", got)
+	}
+}
+
+func TestReleaseFilesTimeoutFinishingInTimeReturnsFiles(t *testing.T) {
+	kr, qs := newDetachTestResolver(t, 1, delayedListEngine{delay: 20 * time.Millisecond, calls: &atomic.Int32{}})
+	q := qs[0]
+	q.TimeoutMS = 5000
+	res, err := kr.ResolveSourcesWithResult(context.Background(), "plug", q)
+	if err != nil || res.Started || len(res.Candidates) != 1 || len(res.Candidates[0].Files) != 1 {
+		t.Fatalf("listing within the cap = %+v err=%v, want the files", res, err)
+	}
+}
+
+func TestReleaseFilesTimeoutWaitsWithoutTimeoutMS(t *testing.T) {
+	const delay = 400 * time.Millisecond
+	kr, qs := newDetachTestResolver(t, 1, delayedListEngine{delay: delay, calls: &atomic.Int32{}})
+	start := time.Now()
+	res, err := kr.ResolveSourcesWithResult(context.Background(), "plug", qs[0])
+	if err != nil || res.Started || len(res.Candidates) != 1 {
+		t.Fatalf("uncapped release_files = %+v err=%v", res, err)
+	}
+	if time.Since(start) < delay {
+		t.Fatalf("uncapped release_files returned before the listing finished")
+	}
+}
+
+func TestReleaseFilesTimeoutStopsBeforeContextDeadline(t *testing.T) {
+	gate := make(chan struct{})
+	defer close(gate)
+	kr, qs := newDetachTestResolver(t, 1, delayedListEngine{calls: &atomic.Int32{}, gate: gate})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	q := qs[0]
+	q.TimeoutMS = 60000
+	start := time.Now()
+	res, err := kr.ResolveSourcesWithResult(ctx, "plug", q)
+	took := time.Since(start)
+	if err != nil || !res.Started || len(res.Candidates) != 0 {
+		t.Fatalf("listing under a 2 s deadline = %+v err=%v, want started", res, err)
+	}
+	if took >= 1900*time.Millisecond || ctx.Err() != nil {
+		t.Fatalf("returned after %v (ctx err %v), want before the 2 s deadline", took, ctx.Err())
+	}
+}
+
+func TestReleaseFilesWaitBudget(t *testing.T) {
+	now := time.Now()
+	bg := context.Background()
+	if got := releaseFilesWaitBudget(bg, now, 0); got != 0 {
+		t.Fatalf("no timeoutMs = %v, want 0", got)
+	}
+	if got := releaseFilesWaitBudget(bg, now, -5); got != 0 {
+		t.Fatalf("negative timeoutMs = %v, want 0", got)
+	}
+	if got := releaseFilesWaitBudget(bg, now, 4000); got != 4*time.Second {
+		t.Fatalf("no deadline = %v, want 4s", got)
+	}
+	if got := releaseFilesWaitBudget(bg, now, 100); got != releaseFilesWaitFloor {
+		t.Fatalf("tiny timeoutMs = %v, want the floor", got)
+	}
+	dctx, cancel := context.WithDeadline(bg, now.Add(10*time.Second))
+	defer cancel()
+	if got := releaseFilesWaitBudget(dctx, now, 60000); got != 8500*time.Millisecond {
+		t.Fatalf("deadline 10s = %v, want 8.5s", got)
+	}
+	if got := releaseFilesWaitBudget(dctx, now, 2000); got != 2*time.Second {
+		t.Fatalf("timeoutMs under deadline = %v, want 2s", got)
+	}
+	sctx, cancel2 := context.WithDeadline(bg, now.Add(time.Second))
+	defer cancel2()
+	if got := releaseFilesWaitBudget(sctx, now, 60000); got != releaseFilesWaitFloor {
+		t.Fatalf("deadline 1s = %v, want the floor", got)
+	}
+}

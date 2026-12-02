@@ -80,12 +80,29 @@ func (r *KindResolver) runDetachedSourceFlight(
 	fn func(workCtx context.Context) (any, error),
 	onAbandonedDone func(res any),
 ) (res any, joined bool, err error) {
-	return r.runSourceFlight(ctx, flightKey, timeout, fn, onAbandonedDone, true)
+	return r.runSourceFlight(ctx, flightKey, timeout, fn, onAbandonedDone, true, 0)
+}
+
+// runDetachedSourceFlightWithin is runDetachedSourceFlight that stops waiting
+// after maxWait (0 means no cap). On expiry the flight keeps running and the
+// call returns errReleaseFilesStarted, the same answer a detached start gives,
+// so a later call with the same key joins it.
+func (r *KindResolver) runDetachedSourceFlightWithin(
+	ctx context.Context,
+	flightKey string,
+	timeout time.Duration,
+	fn func(workCtx context.Context) (any, error),
+	onAbandonedDone func(res any),
+	maxWait time.Duration,
+) (res any, joined bool, err error) {
+	return r.runSourceFlight(ctx, flightKey, timeout, fn, onAbandonedDone, true, maxWait)
 }
 
 // runSourceFlight is runDetachedSourceFlight with a choice of waiting. With
 // wait false it registers or joins the flight and returns at once, without a
-// result; the flight runs to its timeout on its own.
+// result; the flight runs to its timeout on its own. A positive maxWait caps
+// how long a waiting call blocks: when it expires the call returns
+// errReleaseFilesStarted and the flight keeps running.
 func (r *KindResolver) runSourceFlight(
 	ctx context.Context,
 	flightKey string,
@@ -93,6 +110,7 @@ func (r *KindResolver) runSourceFlight(
 	fn func(workCtx context.Context) (any, error),
 	onAbandonedDone func(res any),
 	wait bool,
+	maxWait time.Duration,
 ) (res any, joined bool, err error) {
 	if r == nil {
 		return nil, false, core.ErrNotAvailable
@@ -174,9 +192,21 @@ func (r *KindResolver) runSourceFlight(
 	default:
 	}
 
+	var capC <-chan time.Time
+	if maxWait > 0 {
+		timer := time.NewTimer(maxWait)
+		defer timer.Stop()
+		capC = timer.C
+	}
+
 	select {
 	case <-fl.done:
 		return fl.res, exists, fl.err
+	case <-capC:
+		r.sourceFlightMu.Lock()
+		fl.abandoned = true
+		r.sourceFlightMu.Unlock()
+		return nil, exists, errReleaseFilesStarted
 	case <-ctx.Done():
 		r.sourceFlightMu.Lock()
 		fl.abandoned = true
@@ -515,7 +545,7 @@ func (r *KindResolver) startDetachedReleaseFiles(
 	_, joined, err := r.runSourceFlight(ctx, workKey, sourceReleaseFilesTimeout, func(workCtx context.Context) (any, error) {
 		defer release()
 		return list(workCtx)
-	}, nil, false)
+	}, nil, false, 0)
 	if joined || err != nil {
 		// No new flight runs list, so nothing else gives the slot back.
 		release()
