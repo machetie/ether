@@ -309,10 +309,15 @@ func TestPlaybackFailureClientContract(t *testing.T) {
 						for range 2 { // media loader retry must not consume the remembered error
 							r := f.request(t, "GET", path, h)
 							badStatus := r.Code < 400 || r.Code >= 500
+							wantRetry := ""
 							if tc.partGateway && strings.HasPrefix(path, "/library/parts/") {
 								badStatus = r.Code != http.StatusBadGateway
+								if errors.Is(failure, core.ErrSourceUnavailable) {
+									// Temporary source failure: retryable 503 on the part route only.
+									badStatus, wantRetry = r.Code != http.StatusServiceUnavailable, "2"
+								}
 							}
-							if badStatus || r.Header().Get("Retry-After") != "" || r.Body.Len() != 0 {
+							if badStatus || r.Header().Get("Retry-After") != wantRetry || r.Body.Len() != 0 {
 								t.Fatalf("%s: %d %v %s", path, r.Code, r.Header(), r.Body.String())
 							}
 							checkTimeline()
@@ -330,6 +335,9 @@ func TestPlaybackFailureClientContract(t *testing.T) {
 						badStatus := r.Code < 400 || r.Code >= 500
 						if tc.partGateway && strings.HasPrefix(path, "/library/parts/") {
 							badStatus = r.Code != http.StatusBadGateway
+							if errors.Is(failure, core.ErrSourceUnavailable) {
+								badStatus = r.Code != http.StatusServiceUnavailable
+							}
 						}
 						if badStatus || p.calls != before+1 {
 							t.Fatalf("unbounded media route %s: %d, calls %d -> %d", path, r.Code, before, p.calls)

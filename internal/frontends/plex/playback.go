@@ -3927,6 +3927,13 @@ func (s *Server) writePartErr(w http.ResponseWriter, r *http.Request, pr *Reques
 	if pr != nil && pr.User != nil {
 		s.setTermination(trackID(pr.User.ID, pr.ClientID, pr.SessionID), s.playbackMessageFor(pr, err))
 	}
+	if errors.Is(err, frontend.ErrSourceUnavailable) {
+		// A temporary source failure is retryable; playback/ranges.go answers
+		// the same class with 503 and the same Retry-After.
+		w.Header().Set("Retry-After", "2")
+		writePlaybackStatus(w, http.StatusServiceUnavailable)
+		return
+	}
 	writePlaybackStatus(w, http.StatusBadGateway)
 }
 

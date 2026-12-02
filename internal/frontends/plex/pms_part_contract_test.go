@@ -105,7 +105,7 @@ func TestPartAcquisitionErrorStatus(t *testing.T) {
 		err  error
 		want int
 	}{
-		{core.ErrNotAvailable, 404}, {core.ErrNotFound, 404}, {core.ErrSourceUnavailable, 502}, {errors.New("upstream transport failed"), 502},
+		{core.ErrNotAvailable, 404}, {core.ErrNotFound, 404}, {core.ErrSourceUnavailable, 503}, {fmt.Errorf("kindstream: probe HTTP 502: %w", core.ErrSourceUnavailable), 503}, {errors.New("upstream transport failed"), 502},
 	} {
 		f := newFixture()
 		f.playback.failures[fightClub.Key] = tc.err
@@ -113,6 +113,9 @@ func TestPartAcquisitionErrorStatus(t *testing.T) {
 		f.srv.Close()
 		if r.Code != tc.want {
 			t.Errorf("%v: %d want %d", tc.err, r.Code, tc.want)
+		}
+		if got, want := r.Header().Get("Retry-After"), map[bool]string{true: "2"}[tc.want == 503]; got != want {
+			t.Errorf("%v: Retry-After %q want %q", tc.err, got, want)
 		}
 	}
 }
