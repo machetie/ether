@@ -37,8 +37,8 @@ func hasSourceFlight(kr *KindResolver, key string) bool {
 	return ok
 }
 
-// A detached listing started with skipProbe runs under the ":noprobe" flight
-// key; a later attached call with the same flags joins it and gets the files
+// A detached listing started with skipProbe runs under the probe-less flight
+// key ("release_files_skip_probe:"); a later attached call with the same flags joins it and gets the files
 // with probeSkipped set; a full call afterwards runs the probe.
 func TestReleaseFilesDetachWithSkipProbe(t *testing.T) {
 	ctx := context.Background()
@@ -53,8 +53,9 @@ func TestReleaseFilesDetachWithSkipProbe(t *testing.T) {
 		t.Fatalf("detached skip call = %+v, %v; want started and no files", res, err)
 	}
 	key := "release_files:" + candidateNZBKey(*q.Candidate)
-	if !hasSourceFlight(kr, key+":noprobe") {
-		t.Fatalf("no flight under %q", key+":noprobe")
+	skipKey := "release_files_skip_probe:" + candidateNZBKey(*q.Candidate)
+	if !hasSourceFlight(kr, skipKey) {
+		t.Fatalf("no flight under %q", skipKey)
 	}
 	if hasSourceFlight(kr, key) {
 		t.Fatalf("detached skipProbe call used the full flight key %q", key)
