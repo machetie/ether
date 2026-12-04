@@ -192,3 +192,18 @@ func TestAwaitKindSourceResolvesWithoutSavedWinner(t *testing.T) {
 		t.Fatalf("played %q, want the fresh source", got)
 	}
 }
+
+// S4: an expired winner that cannot be reused is not revived by the resolve
+// that ran when the plugin's answer no longer offers it.
+func TestResolveDropsExpiredWinnerTheAnswerOmits(t *testing.T) {
+	e := newSavedWinnerEnv(t, nil)
+	src := rangeSource("old", "/old.flac")
+	src.ExpiresAt = 1
+	e.save(t, src)
+	if got := e.play(t); got != "audio:/fresh.flac" {
+		t.Fatalf("played %q, want the fresh source, not the omitted old winner", got)
+	}
+	if n := e.resolve.Load(); n == 0 {
+		t.Fatal("expired winner: the plugin was not asked")
+	}
+}

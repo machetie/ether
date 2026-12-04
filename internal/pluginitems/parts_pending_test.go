@@ -109,7 +109,7 @@ func TestPartCandidatesCachePreservesWinnerAndExpires(t *testing.T) {
 	}
 
 	// Saving candidates alone must NOT look like a winning source in GetPartResolution.
-	if err := s.SavePartCandidates(ctx, ref, nil, cands); err != nil {
+	if err := s.SavePartCandidates(ctx, ref, nil, cands, nil); err != nil {
 		t.Fatalf("SavePartCandidates: %v", err)
 	}
 	if _, ok, err := s.GetPartResolution(ctx, ref, nil); err != nil || ok {
@@ -142,7 +142,7 @@ func TestPartCandidatesCachePreservesWinnerAndExpires(t *testing.T) {
 	}
 
 	// Re-saving candidates clears negative state and respects min(ExpiresAt) expiry.
-	if err := s.SavePartCandidates(ctx, ref, nil, cands); err != nil {
+	if err := s.SavePartCandidates(ctx, ref, nil, cands, nil); err != nil {
 		t.Fatalf("re-SavePartCandidates: %v", err)
 	}
 	now = now.Add(6 * time.Minute)
@@ -175,5 +175,66 @@ func TestMatchItemPendingReturnsErrPreparingWithoutSavingEmptyMatches(t *testing
 	saved, err := s.ListMatches(ctx, ref)
 	if err != nil || len(saved) != 0 {
 		t.Fatalf("expected 0 saved matches while pending, got %+v (err=%v)", saved, err)
+	}
+}
+
+func TestSavePartCandidatesClearsWinnerTheListOmits(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0)
+	s, _ := openTestService(t, Options{Now: func() time.Time { return now }})
+	if _, err := s.UpsertKind(ctx, "community.books", 10, sampleBookDecl(), false); err != nil {
+		t.Fatalf("UpsertKind: %v", err)
+	}
+	ref := core.NewItemRef("community.books", "book", "book-1")
+	a := core.PlayableSource{ID: "a", Pattern: "range", URL: "https://ex/a.mkv"}
+	b := core.PlayableSource{ID: "b", Pattern: "range", URL: "https://ex/b.mkv"}
+	c := core.PlayableSource{ID: "c", Pattern: "range", URL: "https://ex/c.mkv"}
+	winner := func() (string, bool) {
+		w, ok, err := s.GetPartResolution(ctx, ref, nil)
+		if err != nil {
+			t.Fatalf("GetPartResolution: %v", err)
+		}
+		return w.ID, ok
+	}
+
+	// Winner present in the new list: kept.
+	if err := s.SavePartResolution(ctx, ref, nil, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SavePartCandidates(ctx, ref, nil, []core.PlayableSource{b, a}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := winner(); !ok || id != "a" {
+		t.Fatalf("winner = (%q, %v), want kept a", id, ok)
+	}
+	// Winner omitted: cleared, candidates saved.
+	if err := s.SavePartCandidates(ctx, ref, nil, []core.PlayableSource{b, c}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := winner(); ok {
+		t.Fatalf("omitted winner %q survived", id)
+	}
+	if got, ok, err := s.GetPartCandidates(ctx, ref, nil); err != nil || !ok || len(got) != 2 {
+		t.Fatalf("candidates = (%+v, %v, %v)", got, ok, err)
+	}
+	// Matcher (release id) keeps a winner whose id changed.
+	if err := s.SavePartResolution(ctx, ref, nil, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SavePartCandidates(ctx, ref, nil, []core.PlayableSource{c}, func(saved, cand core.PlayableSource) bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := winner(); !ok || id != "a" {
+		t.Fatalf("matcher: winner = (%q, %v), want kept a", id, ok)
+	}
+	// Negative row: unchanged behaviour (stays cleared, becomes positive candidates only).
+	if err := s.SaveNegativePartResolution(ctx, ref, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SavePartCandidates(ctx, ref, nil, []core.PlayableSource{b}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := winner(); ok {
+		t.Fatal("negative row produced a winner")
 	}
 }

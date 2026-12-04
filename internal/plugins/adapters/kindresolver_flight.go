@@ -154,7 +154,10 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 			if callCap == 0 && len(hostRefused) == 0 && fl.result.pendingFallback == nil && (source == "" || play) && fl.err == nil && len(fl.result.sources) > 0 && rctx.Err() == nil {
 				r.storeCandidates(fk, fl.result.sources)
 				if source == "" && len(exclude) == 0 && r.items != nil {
-					_ = r.items.SavePartCandidates(rctx, item.Ref, partIdx, fl.result.sources)
+					_ = r.items.SavePartCandidates(rctx, item.Ref, partIdx, fl.result.sources,
+						func(saved, cand core.PlayableSource) bool {
+							return playableSourceRelease(saved, item.Title).ID == playableSourceRelease(cand, item.Title).ID
+						})
 				}
 			}
 		}()
