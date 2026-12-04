@@ -3831,7 +3831,7 @@ func (s *Service) SavePartCandidates(ctx context.Context, ref core.ItemRef, part
 		return err
 	}
 	key := resolutionStorageKey(ref, partIdx)
-	drop := 0
+	dropSrc := "" // saved source JSON to clear; cleared only if the row still holds it
 	var savedPattern, savedJSON string
 	var savedNeg int
 	if qerr := s.db.QueryRowContext(ctx,
@@ -3840,21 +3840,27 @@ func (s *Service) SavePartCandidates(ctx context.Context, ref core.ItemRef, part
 		savedPattern != "" && savedJSON != "" && savedJSON != "{}" {
 		var saved core.PlayableSource
 		if json.Unmarshal([]byte(savedJSON), &saved) == nil && !candidatesHoldSource(saved, sources, same) {
-			drop = 1
+			dropSrc = savedJSON
 		}
+	}
+	if savePartCandidatesAfterRead != nil {
+		savePartCandidatesAfterRead()
 	}
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO plugin_resolutions(item_ref, pattern, source, candidates, negative, expires_at)
 VALUES(?, '', '{}', ?, 0, ?)
 ON CONFLICT(item_ref) DO UPDATE SET
-	pattern    = CASE WHEN plugin_resolutions.negative != 0 OR ? = 1 THEN '' ELSE plugin_resolutions.pattern END,
-	source     = CASE WHEN plugin_resolutions.negative != 0 OR ? = 1 THEN '{}' ELSE plugin_resolutions.source END,
+	pattern    = CASE WHEN plugin_resolutions.negative != 0 OR (? != '' AND plugin_resolutions.source = ?) THEN '' ELSE plugin_resolutions.pattern END,
+	source     = CASE WHEN plugin_resolutions.negative != 0 OR (? != '' AND plugin_resolutions.source = ?) THEN '{}' ELSE plugin_resolutions.source END,
 	candidates = excluded.candidates,
 	negative   = 0,
 	expires_at = excluded.expires_at`,
-		key, string(raw), exp, drop, drop)
+		key, string(raw), exp, dropSrc, dropSrc, dropSrc, dropSrc)
 	return err
 }
+
+// savePartCandidatesAfterRead is a test hook run between the read and the write.
+var savePartCandidatesAfterRead func()
 
 // candidatesHoldSource reports whether the saved winner is still offered by
 // cands. A saved source with no id and no matcher cannot be compared, so it is

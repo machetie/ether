@@ -238,3 +238,35 @@ func TestSavePartCandidatesClearsWinnerTheListOmits(t *testing.T) {
 		t.Fatal("negative row produced a winner")
 	}
 }
+
+func TestSavePartCandidatesKeepsWinnerSavedAfterTheRead(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0)
+	s, _ := openTestService(t, Options{Now: func() time.Time { return now }})
+	if _, err := s.UpsertKind(ctx, "community.books", 10, sampleBookDecl(), false); err != nil {
+		t.Fatalf("UpsertKind: %v", err)
+	}
+	ref := core.NewItemRef("community.books", "book", "book-1")
+	old := core.PlayableSource{ID: "old", Pattern: "range", URL: "https://ex/old.mkv"}
+	fresh := core.PlayableSource{ID: "fresh", Pattern: "range", URL: "https://ex/fresh.mkv"}
+	other := core.PlayableSource{ID: "other", Pattern: "range", URL: "https://ex/other.mkv"}
+	if err := s.SavePartResolution(ctx, ref, nil, old); err != nil {
+		t.Fatal(err)
+	}
+	savePartCandidatesAfterRead = func() {
+		savePartCandidatesAfterRead = nil
+		if err := s.SavePartResolution(ctx, ref, nil, fresh); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { savePartCandidatesAfterRead = nil })
+	if err := s.SavePartCandidates(ctx, ref, nil, []core.PlayableSource{other}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if w, ok, err := s.GetPartResolution(ctx, ref, nil); err != nil || !ok || w.ID != "fresh" {
+		t.Fatalf("winner = (%+v, %v, %v), want the winner saved after the read", w, ok, err)
+	}
+	if got, ok, _ := s.GetPartCandidates(ctx, ref, nil); !ok || len(got) != 1 || got[0].ID != "other" {
+		t.Fatalf("candidates not updated: %+v %v", got, ok)
+	}
+}
