@@ -165,6 +165,7 @@ func AttachKindCatalog(syncCtx context.Context, deps KindCatalogDeps) *KindCatal
 		deps.Manager.OnSync(c.syncPlugin)
 		deps.Manager.OnRemove(c.removePlugin)
 	}
+	c.prewarm.log = c.log
 	return c
 }
 
@@ -1647,6 +1648,9 @@ func (c *KindCatalog) ChildrenQuery(ctx context.Context, parent core.RatingKey, 
 		}
 		if cursor == "" && !filtering && q.ChildScanLimit == 0 {
 			c.maybePrewarm(ctx, rec, lib, parentItem, page.Items)
+		} else {
+			c.prewarm.logger().Debug("kind prewarm hook skipped", "component", "kindprewarm", "plugin", rec.PluginID, "album", parentItem.Ref,
+				"cursor_set", cursor != "", "filtering", filtering, "child_scan_limit", q.ChildScanLimit)
 		}
 		return experience.PluginBrowsePage{
 			Items:      c.projectItems(ctx, rec, lib, page.Items),
