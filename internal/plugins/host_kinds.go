@@ -804,6 +804,10 @@ func WithBackgroundCall(ctx context.Context) context.Context {
 	return context.WithValue(wasm.WithBackgroundCall(ctx), backgroundCallKey{}, true)
 }
 
+// WithNoBusyWait lets a background job a viewer's action started run while
+// playback is active instead of waiting for it to end.
+func WithNoBusyWait(ctx context.Context) context.Context { return wasm.WithNoBusyWait(ctx) }
+
 func isBackgroundCall(ctx context.Context) bool {
 	if bg, _ := ctx.Value(backgroundCallKey{}).(bool); bg {
 		return true

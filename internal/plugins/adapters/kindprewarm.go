@@ -149,7 +149,9 @@ func (p *kindPrewarmer) start(parent context.Context, pluginID, route, libraryKe
 	if parent == nil {
 		parent = context.Background()
 	}
-	bg := plugins.WithBackgroundCall(parent)
+	// Opening an album is the viewer's own action, often made while a track
+	// plays: the job must not wait for playback to end (Busy), or it never runs.
+	bg := plugins.WithNoBusyWait(plugins.WithBackgroundCall(parent))
 	go func() {
 		defer func() {
 			_ = recover() // a failing warm-up must never take the server down

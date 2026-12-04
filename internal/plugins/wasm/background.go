@@ -207,8 +207,21 @@ func EffectiveDeadline(path string, granted time.Duration, stremio bool) time.Du
 	return route
 }
 
+type noBusyWaitKey struct{}
+
+// WithNoBusyWait marks a background-pool call that a viewer's own action
+// triggered (the prepare-on-album-open job). It still takes a job lane, but
+// does not pause while playback or host load is high: that wait only ends when
+// playback does, so the call would sit until its deadline and do nothing.
+func WithNoBusyWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noBusyWaitKey{}, true)
+}
+
 // WaitBackground yields before starting work and at each host-service boundary.
 func WaitBackground(ctx context.Context, busy func() bool) error {
+	if nb, _ := ctx.Value(noBusyWaitKey{}).(bool); nb {
+		return ctx.Err()
+	}
 	for busy != nil && busy() {
 		timer := time.NewTimer(time.Second)
 		select {
