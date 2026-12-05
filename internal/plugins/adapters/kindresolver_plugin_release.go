@@ -3,6 +3,7 @@ package adapters
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -295,6 +296,12 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 		},
 	})
 	if err != nil {
+		// The plugin's own stream URL answers 404 or 410: the plugin no
+		// longer has the release, as its open route answering so would say.
+		var probe *kindstream.ProbeStatusError
+		if errors.As(err, &probe) && (probe.Status == http.StatusNotFound || probe.Status == http.StatusGone) {
+			return nil, fmt.Errorf("plugin %s stream %s: %w: %w", rec.ID, ref.ID, err, kindstream.ErrPluginAnswer)
+		}
 		return nil, err
 	}
 	return kindstream.MediaSource(bs, rel.ID), nil

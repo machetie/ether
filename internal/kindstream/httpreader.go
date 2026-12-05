@@ -368,9 +368,15 @@ func (r *HTTPReaderAt) probe(ctx context.Context) error {
 
 	default:
 		_ = resp.Body.Close()
-		return fmt.Errorf("kindstream: probe HTTP %d", resp.StatusCode)
+		return &ProbeStatusError{Status: resp.StatusCode}
 	}
 }
+
+// ProbeStatusError is an open probe that the source answered with an
+// unexpected HTTP status.
+type ProbeStatusError struct{ Status int }
+
+func (e *ProbeStatusError) Error() string { return fmt.Sprintf("kindstream: probe HTTP %d", e.Status) }
 
 func (r *HTTPReaderAt) doRangeRequest(ctx context.Context, start, end int64) (*http.Response, string, error) {
 	targetURL, err := r.tmpl.Expand(TemplateVars{

@@ -34,6 +34,7 @@ type goneRig struct {
 
 	mu          sync.Mutex
 	openStatus  map[string]int
+	streamState map[string]int // HTTP status of a release's stream URL (200 when absent)
 	excludes    [][]string
 	hostRefused [][]string
 	answer      func(exclude []string) []string // release ids offered, given client.exclude
@@ -56,11 +57,18 @@ func goneSource(id string) core.PlayableSource {
 
 func newGoneRig(t *testing.T, opts ...func(*goneRig)) *goneRig {
 	t.Helper()
-	g := &goneRig{openStatus: map[string]int{}, viewer: &core.Viewer{ID: 1, IsOwner: true}, mkSource: goneSource, engine: kindFailoverEngine{}}
+	g := &goneRig{openStatus: map[string]int{}, streamState: map[string]int{}, viewer: &core.Viewer{ID: 1, IsOwner: true}, mkSource: goneSource, engine: kindFailoverEngine{}}
 	for _, o := range opts {
 		o(g)
 	}
 	mediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		st := g.streamState[strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), ".flac")]
+		g.mu.Unlock()
+		if st != 0 {
+			http.Error(w, "stream status", st)
+			return
+		}
 		w.Header().Set("Content-Type", "audio/flac")
 		_, _ = w.Write([]byte("audio:" + r.URL.Path))
 	}))
@@ -163,6 +171,12 @@ func newGoneRig(t *testing.T, opts ...func(*goneRig)) *goneRig {
 	}
 	g.item = item
 	return g
+}
+
+func (g *goneRig) setStreamStatus(id string, st int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.streamState[id] = st
 }
 
 func (g *goneRig) setStatus(id string, st int) {
@@ -342,5 +356,42 @@ func TestSavedWinnerTransientFailureIsNotRefused(t *testing.T) {
 	}
 	if len(g.excludes[0]) != 0 || len(g.hostRefused[0]) != 0 {
 		t.Fatalf("resolve exclude %v host_refused %v, want none", g.excludes[0], g.hostRefused[0])
+	}
+}
+
+// A stream URL that answers 410 or 404 during the open probe is the plugin's
+// refusal: the release is excluded and the plugin re-asked in the same press.
+func TestPluginStreamGoneIsRefusedAndReasked(t *testing.T) {
+	for _, status := range []int{410, 404} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			g := newGoneRig(t)
+			g.answer = answerUnlessExcluded
+			g.setStreamStatus("A", status)
+			if got := g.press(t); got != "audio:/B.flac" {
+				t.Fatalf("served %q, want B", got)
+			}
+			if n := g.resolveCalls(); n != 2 {
+				t.Fatalf("resolve calls = %d, want 2", n)
+			}
+			if !slices.Contains(g.excludes[1], "A") || !slices.Contains(g.hostRefused[1], "A") {
+				t.Fatalf("re-ask exclude %v host_refused %v, want A in both", g.excludes[1], g.hostRefused[1])
+			}
+		})
+	}
+}
+
+// A stream URL that answers 503 is transient: no refusal, no re-ask.
+func TestPluginStreamUnavailableIsNotRefused(t *testing.T) {
+	g := newGoneRig(t)
+	g.answer = func([]string) []string { return []string{"A"} }
+	g.setStreamStatus("A", 503)
+	if m, err := g.kr.OpenKindExcluding(context.Background(), g.viewer, g.item.Key, nil, nil); err == nil {
+		m.Closer.Close()
+		t.Fatal("open succeeded, want failure")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.excludes) != 1 || len(g.excludes[0]) != 0 || len(g.hostRefused[0]) != 0 {
+		t.Fatalf("resolve calls %v host_refused %v, want one call with none", g.excludes, g.hostRefused)
 	}
 }
