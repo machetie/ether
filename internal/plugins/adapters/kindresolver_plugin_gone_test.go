@@ -37,6 +37,11 @@ type goneRig struct {
 	excludes    [][]string
 	hostRefused [][]string
 	answer      func(exclude []string) []string // release ids offered, given client.exclude
+
+	// Optional overrides, set by a rig option before the plugin is built.
+	mkSource func(id string) core.PlayableSource // default goneSource
+	engine   core.Engine                         // default kindFailoverEngine
+	indexer  core.Indexer                        // default none
 }
 
 func goneSource(id string) core.PlayableSource {
@@ -49,9 +54,12 @@ func goneSource(id string) core.PlayableSource {
 	}
 }
 
-func newGoneRig(t *testing.T) *goneRig {
+func newGoneRig(t *testing.T, opts ...func(*goneRig)) *goneRig {
 	t.Helper()
-	g := &goneRig{openStatus: map[string]int{}, viewer: &core.Viewer{ID: 1, IsOwner: true}}
+	g := &goneRig{openStatus: map[string]int{}, viewer: &core.Viewer{ID: 1, IsOwner: true}, mkSource: goneSource, engine: kindFailoverEngine{}}
+	for _, o := range opts {
+		o(g)
+	}
 	mediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "audio/flac")
 		_, _ = w.Write([]byte("audio:" + r.URL.Path))
@@ -84,7 +92,7 @@ func newGoneRig(t *testing.T) *goneRig {
 			g.mu.Unlock()
 			var resp core.KindResolveResponse
 			for _, id := range ids {
-				resp.Sources = append(resp.Sources, goneSource(id))
+				resp.Sources = append(resp.Sources, g.mkSource(id))
 			}
 			resp.TTLSec = 600
 			raw, _ := json.Marshal(resp)
@@ -145,8 +153,8 @@ func newGoneRig(t *testing.T) *goneRig {
 	}
 	g.kr = adapters.NewKindResolver(adapters.KindResolverDeps{
 		Manager: g.h.mgr, Libraries: g.h.libs, Items: g.h.items, Blobs: g.h.blobs, Catalog: g.h.catalog,
-		Engine: kindFailoverEngine{},
-		HTTP:   httpClient, Now: func() time.Time { return time.Unix(1_800_000_000, 0) }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Engine: g.engine, Indexer: g.indexer,
+		HTTP: httpClient, Now: func() time.Time { return time.Unix(1_800_000_000, 0) }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	t.Cleanup(g.kr.Close)
 	item, _, err := g.h.items.GetByExternal(ctx, pluginID, "recordings", "t1")

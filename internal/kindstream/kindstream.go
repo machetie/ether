@@ -29,6 +29,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/stream"
 )
 
 // Retrieval pattern constants (spec §4.1, §4.3).
@@ -81,7 +82,38 @@ type SourceFailure struct {
 
 // PluginAnswer reports whether the failure points at the plugin's own
 // answer (see ErrPluginAnswer) rather than at an unavailable host.
-func (f SourceFailure) PluginAnswer() bool { return errors.Is(f.Err, ErrPluginAnswer) }
+func (f SourceFailure) PluginAnswer() bool { return IsPluginRefusal(f.Err) }
+
+// IsPluginRefusal reports whether err means the plugin's release can never be
+// opened, so the host refuses it like a plugin-answer failure: it is
+// remembered, excluded, and the plugin is asked for another. That is
+// ErrPluginAnswer, plus a Usenet release rejected from the release itself:
+// the NZB lacks segments or volumes (stream.ErrIncomplete), no playable file,
+// an archive that cannot be streamed, a missing archive volume, or an
+// archive that is compressed, encrypted, solid or unsupported. Timeouts,
+// cancellations, provider errors, missing or corrupt articles and a corrupt
+// archive body are not refusals: a retry or another provider can succeed.
+func IsPluginRefusal(err error) bool {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	for _, target := range []error{
+		ErrPluginAnswer,
+		stream.ErrIncomplete,
+		core.ErrArchiveUnstreamable,
+		core.ErrNoUsableFile,
+		archive.ErrMissingVolume,
+		archive.ErrCompressed,
+		archive.ErrEncrypted,
+		archive.ErrSolid,
+		archive.ErrUnsupported,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
 
 // DefaultMaxNonVideoReleaseGrabs bounds how many non-video Usenet release
 // candidates OpenSources will fetch in a single play attempt before stopping,

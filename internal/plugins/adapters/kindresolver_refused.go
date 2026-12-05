@@ -1,7 +1,6 @@
 package adapters
 
 import (
-	"errors"
 	"slices"
 	"strconv"
 	"sync"
@@ -192,7 +191,7 @@ func refusedReaskWait(remaining time.Duration, hasDeadline bool, elapsed time.Du
 }
 
 func (r *KindResolver) noteRefused(item core.KindItem, partIdx *int, src core.PlayableSource, err error) {
-	if errors.Is(err, kindstream.ErrPluginAnswer) {
+	if kindstream.IsPluginRefusal(err) {
 		r.refused.note(refusedKey(item.Ref, partIdx), []string{playableSourceRelease(src, item.Title).ID, src.ID}, r.refusedNow())
 	}
 }

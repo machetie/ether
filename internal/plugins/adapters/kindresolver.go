@@ -3078,7 +3078,7 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 			r.noteRefused(item, partIdx, src, err)
 			if skipped != nil {
 				skipped.attempts = append(skipped.attempts, kindstream.SourceFailure{Source: src, Err: err})
-				if errors.Is(err, kindstream.ErrPluginAnswer) {
+				if kindstream.IsPluginRefusal(err) {
 					skipped.anyPluginAnswer = true
 				}
 			}
