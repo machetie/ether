@@ -393,10 +393,10 @@ func TestUpgradeOneLoopPerPluginAndCooldown(t *testing.T) {
 	<-entered // loop one is inside its first ask
 	g.r.upgrader.maybeStart(t.Context(), g.r, rec, lib, upItem("b"), nil, mp3)
 	g.r.upgrader.mu.Lock()
-	_, bTracked := g.r.upgrader.last[flightKeyForItem(upItem("b").Ref, nil)]
+	queuedB := len(g.r.upgrader.queue["plugin.up"])
 	g.r.upgrader.mu.Unlock()
-	if bTracked {
-		t.Fatal("second loop for the same plugin started")
+	if queuedB != 1 || g.askCount() != 1 {
+		t.Fatalf("second item must wait in the queue: queued=%d asks=%d", queuedB, g.askCount())
 	}
 	g.r.upgrader.maybeStart(t.Context(), g.r, pluginitems.KindRecord{PluginID: "plugin.two"}, lib, upItem("c"), nil, mp3)
 	<-entered // another plugin has its own loop
@@ -505,5 +505,114 @@ func TestUpgradeSkipsWhilePoolBusy(t *testing.T) {
 	g.start(item, mp3)
 	if g.askCount() != 1 || len(g.sleeps) < 3 || g.sleeps[1] != kindUpgradeSkipWait || g.sleeps[2] != kindUpgradeSkipWait {
 		t.Fatalf("asks=%d sleeps=%v, want two uncounted skips then one ask", g.askCount(), g.sleeps)
+	}
+}
+
+// Three provisional winners in a row all get their loops, one at a time, in order.
+func TestUpgradeQueueRunsItemsInOrderOneAtATime(t *testing.T) {
+	g := newUpgradeRig(t)
+	mp3 := upSrc("mp3", true)
+	var order []string
+	var inFlight, maxInFlight int
+	g.r.upgrader.ask = func(ctx context.Context, _ *KindResolver, job *upgradeJob) (kindResolveResult, error) {
+		g.mu.Lock()
+		inFlight++
+		maxInFlight = max(maxInFlight, inFlight)
+		order = append(order, job.item.ID)
+		g.mu.Unlock()
+		defer func() { g.mu.Lock(); inFlight--; g.mu.Unlock() }()
+		return res(upSrc("flac-"+job.item.ID, false), mp3)
+	}
+	rec := pluginitems.KindRecord{PluginID: "plugin.up"}
+	lib := core.Library{Key: "lib"}
+	gate := make(chan struct{})
+	g.r.upgrader.sleep = func(ctx context.Context, d time.Duration) error {
+		if d == kindUpgradeFirstDelay {
+			<-gate
+		}
+		return ctx.Err()
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		g.saveWinner(upItem(id), mp3)
+		g.r.upgrader.maybeStart(t.Context(), g.r, rec, lib, upItem(id), nil, mp3)
+	}
+	close(gate)
+	g.r.flightWG.Wait()
+	if len(order) != 3 || order[0] != "a" || order[1] != "b" || order[2] != "c" || maxInFlight != 1 {
+		t.Fatalf("order=%v maxInFlight=%d", order, maxInFlight)
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		if _, found := g.saved(upItem(id)); found {
+			t.Errorf("item %s not released", id)
+		}
+	}
+	if len(g.r.upgrader.running) != 0 || len(g.r.upgrader.queue) != 0 {
+		t.Fatal("worker slot or queue left behind")
+	}
+}
+
+// A duplicate enqueue is ignored; the queue holds at most kindUpgradeQueueCap items.
+func TestUpgradeQueueDedupAndCap(t *testing.T) {
+	g := newUpgradeRig(t)
+	mp3 := upSrc("mp3", true)
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	g.r.upgrader.ask = func(ctx context.Context, _ *KindResolver, job *upgradeJob) (kindResolveResult, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-gate
+		return res()
+	}
+	rec := pluginitems.KindRecord{PluginID: "plugin.up"}
+	lib := core.Library{Key: "lib"}
+	g.r.upgrader.maybeStart(t.Context(), g.r, rec, lib, upItem("first"), nil, mp3)
+	<-entered
+	for i := 0; i < kindUpgradeQueueCap+5; i++ {
+		g.r.upgrader.maybeStart(t.Context(), g.r, rec, lib, upItem("q"+string(rune('A'+i))), nil, mp3)
+	}
+	g.r.upgrader.mu.Lock()
+	n := len(g.r.upgrader.queue["plugin.up"])
+	// Clear the cooldown so the duplicate check, not the cooldown, is what refuses.
+	delete(g.r.upgrader.last, flightKeyForItem(upItem("qA").Ref, nil))
+	g.r.upgrader.mu.Unlock()
+	if n != kindUpgradeQueueCap {
+		t.Fatalf("queue = %d, want cap %d", n, kindUpgradeQueueCap)
+	}
+	g.r.upgrader.mu.Lock()
+	g.r.upgrader.queue["plugin.up"] = g.r.upgrader.queue["plugin.up"][:3]
+	g.r.upgrader.mu.Unlock()
+	g.r.upgrader.maybeStart(t.Context(), g.r, rec, lib, upItem("qA"), nil, mp3)
+	g.r.upgrader.mu.Lock()
+	n = len(g.r.upgrader.queue["plugin.up"])
+	g.r.upgrader.mu.Unlock()
+	if n != 3 {
+		t.Fatalf("duplicate enqueue grew the queue to %d", n)
+	}
+	close(gate)
+	g.r.flightWG.Wait()
+}
+
+// An item that waited longer than the queue TTL is dropped, not asked.
+func TestUpgradeQueueItemExpires(t *testing.T) {
+	g := newUpgradeRig(t)
+	mp3 := upSrc("mp3", true)
+	var asked []string
+	var once sync.Once
+	g.r.upgrader.ask = func(ctx context.Context, _ *KindResolver, job *upgradeJob) (kindResolveResult, error) {
+		g.mu.Lock()
+		asked = append(asked, job.item.ID)
+		g.mu.Unlock()
+		once.Do(func() { g.advance(kindUpgradeQueueTTL + time.Second) }) // the first loop is slow
+		return res()
+	}
+	rec := pluginitems.KindRecord{PluginID: "plugin.up"}
+	lib := core.Library{Key: "lib"}
+	g.r.upgrader.maybeStart(t.Context(), g.r, rec, lib, upItem("a"), nil, mp3)
+	g.r.upgrader.maybeStart(t.Context(), g.r, rec, lib, upItem("b"), nil, mp3)
+	g.r.flightWG.Wait()
+	if len(asked) != 1 || asked[0] != "a" {
+		t.Fatalf("asked %v, want only a (b expired in the queue)", asked)
 	}
 }

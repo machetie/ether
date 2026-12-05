@@ -37,6 +37,11 @@ const (
 	kindUpgradeMaxTracked = 512
 	// kindUpgradeDBTimeout bounds the store calls of a release.
 	kindUpgradeDBTimeout = 10 * time.Second
+	// kindUpgradeQueueCap bounds the items waiting for a plugin's worker.
+	kindUpgradeQueueCap = 32
+	// kindUpgradeQueueTTL is the longest an item waits in the queue; after it
+	// the item is dropped and re-triggers at its next open.
+	kindUpgradeQueueTTL = 15 * time.Minute
 )
 
 // kindUpgrader drives the "upgrade ask" that follows a provisional winner: a
@@ -48,7 +53,8 @@ const (
 type kindUpgrader struct {
 	mu      sync.Mutex
 	last    map[resolveFlightKey]time.Time // loop start per item, for the cooldown
-	running map[string]bool                // plugin id -> an ask loop is running
+	running map[string]bool                // plugin id -> a worker is running
+	queue   map[string][]*upgradeJob       // plugin id -> items waiting for the worker (FIFO)
 	stop    context.Context
 	cancel  context.CancelFunc
 	closed  bool
@@ -70,6 +76,7 @@ type upgradeJob struct {
 	winner  core.PlayableSource
 	fk      resolveFlightKey
 	base    context.Context // values of the play, never its cancellation
+	queued  time.Time       // when the job joined the queue
 }
 
 func (u *kindUpgrader) clock() time.Time {
@@ -120,8 +127,9 @@ func (u *kindUpgrader) shutdown() {
 
 // maybeStart starts the upgrade loop for an item whose provisional winner was
 // just saved or reopened. It returns at once and never blocks the caller; it
-// starts nothing unless the winner is provisional, the open is a real play,
-// the item is out of cooldown and no other loop runs for the plugin.
+// starts nothing unless the winner is provisional, the open is a real play and
+// the item is out of cooldown. When the plugin's worker is busy the item joins
+// a bounded FIFO queue (one ask in flight per plugin, always).
 func (u *kindUpgrader) maybeStart(ctx context.Context, r *KindResolver, rec pluginitems.KindRecord, lib core.Library, item core.KindItem, partIdx *int, winner core.PlayableSource) {
 	if r == nil || r.items == nil || !winner.Provisional {
 		return
@@ -134,7 +142,7 @@ func (u *kindUpgrader) maybeStart(ctx context.Context, r *KindResolver, rec plug
 
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.closed || u.running[rec.PluginID] {
+	if u.closed {
 		return
 	}
 	if t, ok := u.last[fk]; ok && now.Sub(t) < kindUpgradeCooldown {
@@ -153,6 +161,28 @@ func (u *kindUpgrader) maybeStart(ctx context.Context, r *KindResolver, rec plug
 			return
 		}
 	}
+	if u.running[rec.PluginID] && !u.queueRoomLocked(rec.PluginID, fk) {
+		return
+	}
+	if partIdx != nil {
+		part := *partIdx
+		partIdx = &part
+	}
+	// The ask carries the play's values but none of its marks: a press's
+	// preparing wait and host-refused ids must not leak into the ask.
+	base := context.WithoutCancel(ctx)
+	base = context.WithValue(base, preparingWaitKey{}, nil)
+	base = context.WithValue(base, hostRefusedKey{}, []string(nil))
+	job := &upgradeJob{rec: rec, lib: lib, item: item, partIdx: partIdx, winner: winner, fk: fk, base: base, queued: now}
+
+	if u.running[rec.PluginID] {
+		if u.queue == nil {
+			u.queue = make(map[string][]*upgradeJob)
+		}
+		u.queue[rec.PluginID] = append(u.queue[rec.PluginID], job)
+		u.last[fk] = now
+		return
+	}
 	r.flightMu.Lock()
 	if r.flightClosed {
 		r.flightMu.Unlock()
@@ -169,25 +199,46 @@ func (u *kindUpgrader) maybeStart(ctx context.Context, r *KindResolver, rec plug
 	}
 	u.running[rec.PluginID] = true
 	u.last[fk] = now
-
-	if partIdx != nil {
-		part := *partIdx
-		partIdx = &part
-	}
-	// The ask carries the play's values but none of its marks: a press's
-	// preparing wait and host-refused ids must not leak into the ask.
-	base := context.WithoutCancel(ctx)
-	base = context.WithValue(base, preparingWaitKey{}, nil)
-	base = context.WithValue(base, hostRefusedKey{}, []string(nil))
-	job := &upgradeJob{rec: rec, lib: lib, item: item, partIdx: partIdx, winner: winner, fk: fk, base: base}
 	stop := u.stop
-	go u.run(stop, r, job)
+	go u.worker(stop, r, job)
 }
 
-func (u *kindUpgrader) freeSlot(pluginID string) {
+// queueRoomLocked reports whether the plugin's queue can take the item: it
+// is not full and does not hold the item already. u.mu is held.
+func (u *kindUpgrader) queueRoomLocked(pluginID string, fk resolveFlightKey) bool {
+	q := u.queue[pluginID]
+	if len(q) >= kindUpgradeQueueCap {
+		return false
+	}
+	for _, j := range q {
+		if j.fk == fk {
+			return false
+		}
+	}
+	return true
+}
+
+// nextJob hands the worker the next queued item of the plugin, dropping the
+// ones that waited too long. With nothing left (or after shutdown) it frees the
+// plugin's worker slot and returns nil, in one step under the lock so a
+// concurrent maybeStart either queues behind a live worker or starts a new one.
+func (u *kindUpgrader) nextJob(stop context.Context, pluginID string) *upgradeJob {
 	u.mu.Lock()
+	defer u.mu.Unlock()
+	now := u.clock()
+	for stop.Err() == nil && len(u.queue[pluginID]) > 0 {
+		j := u.queue[pluginID][0]
+		u.queue[pluginID][0] = nil
+		u.queue[pluginID] = u.queue[pluginID][1:]
+		if now.Sub(j.queued) >= kindUpgradeQueueTTL {
+			continue
+		}
+		u.last[j.fk] = now
+		return j
+	}
+	delete(u.queue, pluginID)
 	delete(u.running, pluginID)
-	u.mu.Unlock()
+	return nil
 }
 
 func (r *KindResolver) upgradeLog(msg string, args ...any) {
@@ -196,11 +247,17 @@ func (r *KindResolver) upgradeLog(msg string, args ...any) {
 	}
 }
 
-func (u *kindUpgrader) run(stop context.Context, r *KindResolver, job *upgradeJob) {
+// worker runs the plugin's queued items one after another: exactly one ask is
+// in flight per plugin.
+func (u *kindUpgrader) worker(stop context.Context, r *KindResolver, job *upgradeJob) {
 	defer r.flightWG.Done()
-	slot := sync.OnceFunc(func() { u.freeSlot(job.rec.PluginID) })
-	defer slot()
+	for job != nil {
+		u.runJob(stop, r, job)
+		job = u.nextJob(stop, job.rec.PluginID)
+	}
+}
 
+func (u *kindUpgrader) runJob(stop context.Context, r *KindResolver, job *upgradeJob) {
 	start := u.clock()
 	if u.wait(stop, kindUpgradeFirstDelay) != nil {
 		return
@@ -240,8 +297,12 @@ func (u *kindUpgrader) run(stop context.Context, r *KindResolver, job *upgradeJo
 	if lead == nil {
 		return
 	}
-	slot() // a pending release must not hold the plugin's ask slot
-	u.release(stop, r, job, lead)
+	// A pending release must not hold the plugin's worker: it waits on its own.
+	r.flightWG.Add(1)
+	go func() {
+		defer r.flightWG.Done()
+		u.release(stop, r, job, lead)
+	}()
 }
 
 func (u *kindUpgrader) askOnce(stop context.Context, r *KindResolver, job *upgradeJob) (kindResolveResult, error) {
