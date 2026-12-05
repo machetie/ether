@@ -3181,6 +3181,8 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 	if item.Unavailable != nil {
 		return nil, core.PlayableSource{}, core.ErrNotAvailable
 	}
+	// A press of the item cuts short a background verification open of it.
+	r.upgrader.notePress(item.Ref, partIdx)
 	openStarted := time.Now()
 	refusedKeyForItem := refusedKey(item.Ref, partIdx)
 	remembered := r.refused.get(refusedKeyForItem, r.refusedNow())
@@ -3768,6 +3770,9 @@ func (r *KindResolver) cachedCandidates(fk resolveFlightKey) ([]core.PlayableSou
 }
 
 func (r *KindResolver) invalidateLocalCandidates(ctx context.Context, ref core.ItemRef, partIdx *int) {
+	if v, _ := ctx.Value(upgradeVerifyKey{}).(bool); v {
+		return // a background verification open must not touch the item's candidates
+	}
 	r.deleteCandidates(flightKeyForItem(ref, partIdx))
 	if r.items != nil {
 		_ = r.items.InvalidateExactResolution(ctx, ref, partIdx)

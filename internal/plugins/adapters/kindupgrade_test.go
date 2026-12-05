@@ -1,8 +1,13 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +31,9 @@ type upgradeRig struct {
 	answer func(n int) (kindResolveResult, error)
 	onWait func(n int) // called under no lock after sleep n (1-based)
 	held   atomic.Bool
+
+	verifies []string
+	verifyFn func(ctx context.Context, lead core.PlayableSource) error
 }
 
 func newUpgradeRig(t *testing.T) *upgradeRig {
@@ -54,6 +62,16 @@ func newUpgradeRig(t *testing.T) *upgradeRig {
 			g.onWait(n)
 		}
 		return ctx.Err()
+	}
+	g.r.upgrader.verify = func(ctx context.Context, _ *KindResolver, _ *upgradeJob, lead core.PlayableSource) error {
+		g.mu.Lock()
+		g.verifies = append(g.verifies, lead.ID)
+		fn := g.verifyFn
+		g.mu.Unlock()
+		if fn != nil {
+			return fn(ctx, lead)
+		}
+		return nil
 	}
 	g.r.upgrader.ask = func(ctx context.Context, _ *KindResolver, _ *upgradeJob) (kindResolveResult, error) {
 		g.mu.Lock()
@@ -614,5 +632,246 @@ func TestUpgradeQueueItemExpires(t *testing.T) {
 	g.r.flightWG.Wait()
 	if len(asked) != 1 || asked[0] != "a" {
 		t.Fatalf("asked %v, want only a (b expired in the queue)", asked)
+	}
+}
+
+func (g *upgradeRig) logTo(buf *bytes.Buffer) {
+	var mu sync.Mutex
+	g.r.log = slog.New(slog.NewTextHandler(&lockedWriter{mu: &mu, buf: buf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+}
+
+type lockedWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+// A lead that fails to open releases nothing: the lossy winner and its
+// candidates stay, one Info line is logged, the loop goes on to the next ask,
+// and the same lead is not verified again in this loop.
+func TestUpgradeVerifyFailureKeepsWinner(t *testing.T) {
+	g := newUpgradeRig(t)
+	var logs bytes.Buffer
+	g.logTo(&logs)
+	item := upItem("a")
+	mp3 := upSrc("mp3", true)
+	g.saveWinner(item, mp3)
+	g.r.storeCandidates(flightKeyForItem(item.Ref, nil), []core.PlayableSource{mp3})
+	cold, warm := upSrc("cold", false), upSrc("warm", false)
+	g.verifyFn = func(_ context.Context, lead core.PlayableSource) error {
+		if lead.ID == "cold" {
+			return errors.New("upstream HTTP 503")
+		}
+		return nil
+	}
+	g.answer = func(n int) (kindResolveResult, error) {
+		if n <= 2 {
+			return res(cold, mp3)
+		}
+		return res(warm, cold, mp3)
+	}
+	g.start(item, mp3)
+	if g.askCount() != 3 {
+		t.Fatalf("asks = %d, want 3 (failure is counted, loop goes on)", g.askCount())
+	}
+	if want := []string{"cold", "warm"}; len(g.verifies) != 2 || g.verifies[0] != want[0] || g.verifies[1] != want[1] {
+		t.Fatalf("verified %v, want %v (the failed lead is not verified twice)", g.verifies, want)
+	}
+	if n := strings.Count(logs.String(), "upgrade lead failed to open, keeping lossy winner"); n != 1 {
+		t.Fatalf("failure line logged %d times:\n%s", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), "503") || !strings.Contains(logs.String(), item.Ref.String()) {
+		t.Errorf("log line lacks the error or item ref:\n%s", logs.String())
+	}
+	if _, found := g.saved(item); found {
+		t.Fatal("the warm lead verified, so the release should have happened")
+	}
+}
+
+// When no lead ever verifies the winner row and candidates are untouched.
+func TestUpgradeVerifyFailureNeverReleases(t *testing.T) {
+	g := newUpgradeRig(t)
+	item := upItem("a")
+	mp3 := upSrc("mp3", true)
+	g.saveWinner(item, mp3)
+	g.r.storeCandidates(flightKeyForItem(item.Ref, nil), []core.PlayableSource{mp3})
+	g.verifyFn = func(context.Context, core.PlayableSource) error { return errors.New("deadline") }
+	g.answer = func(int) (kindResolveResult, error) { return res(upSrc("flac", false), mp3) }
+	g.start(item, mp3)
+	if g.askCount() != kindUpgradeMaxAsks || len(g.verifies) != 1 {
+		t.Fatalf("asks=%d verifies=%v, want %d asks and one verification", g.askCount(), g.verifies, kindUpgradeMaxAsks)
+	}
+	if w, found := g.saved(item); !found || w.ID != "mp3" {
+		t.Fatal("lossy winner changed after a failed verification")
+	}
+	cands, ok, _ := g.r.cachedCandidatesFor(t.Context(), item, nil)
+	if !ok || len(cands) != 1 || cands[0].ID != "mp3" {
+		t.Fatalf("candidates changed: %v ok=%v", cands, ok)
+	}
+}
+
+// A verification older than 5 minutes is repeated at release time; if it fails
+// nothing is released.
+func TestUpgradeReverifiesAfterLongHold(t *testing.T) {
+	for _, secondFails := range []bool{false, true} {
+		g := newUpgradeRig(t)
+		item := upItem("a")
+		mp3 := upSrc("mp3", true)
+		g.saveWinner(item, mp3)
+		g.held.Store(true)
+		g.verifyFn = func(context.Context, core.PlayableSource) error {
+			if len(g.verifies) >= 2 && secondFails {
+				return errors.New("link expired")
+			}
+			return nil
+		}
+		g.onWait = func(n int) {
+			if n == 30 { // 30 re-checks of 15 s > 5 min
+				g.held.Store(false)
+			}
+		}
+		g.answer = func(int) (kindResolveResult, error) { return res(upSrc("flac", false), mp3) }
+		g.start(item, mp3)
+		if len(g.verifies) != 2 {
+			t.Fatalf("secondFails=%v: verifications = %v, want 2 (ask time and release time)", secondFails, g.verifies)
+		}
+		_, found := g.saved(item)
+		if found != secondFails {
+			t.Fatalf("secondFails=%v: winner kept=%v", secondFails, found)
+		}
+	}
+}
+
+// A short hold does not repeat the verification.
+func TestUpgradeNoReverifyAfterShortHold(t *testing.T) {
+	g := newUpgradeRig(t)
+	item := upItem("a")
+	mp3 := upSrc("mp3", true)
+	g.saveWinner(item, mp3)
+	g.held.Store(true)
+	g.onWait = func(n int) {
+		if n == 4 {
+			g.held.Store(false)
+		}
+	}
+	g.answer = func(int) (kindResolveResult, error) { return res(upSrc("flac", false), mp3) }
+	g.start(item, mp3)
+	if len(g.verifies) != 1 {
+		t.Fatalf("verifications = %v, want 1", g.verifies)
+	}
+}
+
+// A press of the same item cancels the verification promptly; that is no
+// verdict on the lead, so the loop verifies it again on the next ask.
+func TestUpgradeVerifyCancelledByPress(t *testing.T) {
+	g := newUpgradeRig(t)
+	item := upItem("a")
+	mp3 := upSrc("mp3", true)
+	g.saveWinner(item, mp3)
+	var logs bytes.Buffer
+	g.logTo(&logs)
+	entered := make(chan struct{})
+	var first sync.Once
+	g.verifyFn = func(ctx context.Context, _ core.PlayableSource) error {
+		blocked := false
+		first.Do(func() { blocked = true })
+		if !blocked {
+			return nil
+		}
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	go func() {
+		<-entered
+		g.r.upgrader.notePress(item.Ref, nil)
+	}()
+	g.answer = func(int) (kindResolveResult, error) { return res(upSrc("flac", false), mp3) }
+	g.start(item, mp3)
+	if g.askCount() != 2 || len(g.verifies) != 2 {
+		t.Fatalf("asks=%d verifies=%v, want the cancelled verification repeated", g.askCount(), g.verifies)
+	}
+	if strings.Contains(logs.String(), "failed to open") {
+		t.Fatal("a press cancellation was logged as a failed lead")
+	}
+	if _, found := g.saved(item); found {
+		t.Fatal("second verification passed, winner should be released")
+	}
+}
+
+// The verification waits, like an ask, while a press of the plugin resolves.
+func TestUpgradeVerifyWaitsForPressFlight(t *testing.T) {
+	g := newUpgradeRig(t)
+	item := upItem("a")
+	mp3 := upSrc("mp3", true)
+	g.saveWinner(item, mp3)
+	press := &resolveFlight{done: make(chan struct{}), pluginID: "plugin.up", play: true}
+	g.answer = func(n int) (kindResolveResult, error) {
+		g.r.flightMu.Lock()
+		g.r.flights[resolveFlightKey{ref: "p"}] = press // a press starts after the ask
+		g.r.flightMu.Unlock()
+		return res(upSrc("flac", false), mp3)
+	}
+	g.onWait = func(n int) {
+		if n == 4 {
+			close(press.done)
+		}
+	}
+	g.start(item, mp3)
+	if len(g.verifies) != 1 || g.sleeps[1] != kindUpgradeSkipWait {
+		t.Fatalf("verifies=%v sleeps=%v, want a skip pause before the verification", g.verifies, g.sleeps)
+	}
+}
+
+// The real verification open: a lead that opens and one that fails leave no
+// saved winner, no refused memory, no candidate change and no stats decision.
+func TestUpgradeVerifyOpenHasNoSideEffects(t *testing.T) {
+	media := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/gone") {
+			http.Error(w, "gone", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/flac")
+		_, _ = w.Write([]byte("fLaC-data-0123456789"))
+	}))
+	defer media.Close()
+	items, err := pluginitems.New(t.Context(), store.OpenTest(t), pluginitems.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewKindResolver(KindResolverDeps{Items: items, PluginNZBs: savedWinnerNZBStub{}, HTTP: media.Client()})
+	t.Cleanup(r.Close)
+	item := upItem("a")
+	mp3 := upSrc("mp3", true)
+	if err := items.SavePartResolution(t.Context(), item.Ref, nil, mp3); err != nil {
+		t.Fatal(err)
+	}
+	fk := flightKeyForItem(item.Ref, nil)
+	r.storeCandidates(fk, []core.PlayableSource{mp3})
+	job := &upgradeJob{rec: pluginitems.KindRecord{PluginID: "plugin.up"}, lib: core.Library{Key: "lib"}, item: item, fk: fk, base: context.Background()}
+	good := core.PlayableSource{ID: "good", Pattern: "range", URL: media.URL + "/ok", MIME: "audio/flac"}
+	bad := core.PlayableSource{ID: "bad", Pattern: "range", URL: media.URL + "/gone", MIME: "audio/flac"}
+	if err := r.verifyLeadOpen(t.Context(), job, good); err != nil {
+		t.Fatalf("good lead failed to verify: %v", err)
+	}
+	if err := r.verifyLeadOpen(t.Context(), job, bad); err == nil {
+		t.Fatal("dead lead verified")
+	}
+	if w, found, _, _ := items.GetPartResolutionForOpen(t.Context(), item.Ref, nil); !found || w.ID != "mp3" {
+		t.Fatal("saved winner changed by a verification open")
+	}
+	if c, ok := r.cachedCandidates(fk); !ok || len(c) != 1 || c[0].ID != "mp3" {
+		t.Fatal("candidates changed by a verification open")
+	}
+	if ids := r.refused.get(refusedKey("plugin.up", item.ID, nil), r.refusedNow()); len(ids) != 0 {
+		t.Fatalf("refused memory changed: %v", ids)
+	}
+	if len(r.upgrader.verifying) != 0 {
+		t.Fatal("verification left registered")
 	}
 }

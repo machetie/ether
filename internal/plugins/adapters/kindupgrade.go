@@ -2,10 +2,12 @@ package adapters
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 )
@@ -42,7 +44,21 @@ const (
 	// kindUpgradeQueueTTL is the longest an item waits in the queue; after it
 	// the item is dropped and re-triggers at its next open.
 	kindUpgradeQueueTTL = 15 * time.Minute
+	// kindUpgradeVerifyCap caps the background open that proves a new lead plays.
+	kindUpgradeVerifyCap = 30 * time.Second
+	// kindUpgradeReverifyAfter is the age of a verification after which the
+	// release opens the lead once more (a link can expire during a long hold).
+	kindUpgradeReverifyAfter = 5 * time.Minute
 )
+
+// upgradeVerifyKey marks the context of a verification open. It suppresses the
+// one cache side effect of the open path (dropping the item's candidates when
+// a local file lead is missing).
+type upgradeVerifyKey struct{}
+
+// errUpgradePress is the cancel cause of a verification cut short because a
+// press of the same item started.
+var errUpgradePress = errors.New("kindresolver: upgrade verification cancelled by a press")
 
 // kindUpgrader drives the "upgrade ask" that follows a provisional winner: a
 // plugin marks a source `provisional` when it expects a better copy (FLAC),
@@ -66,6 +82,10 @@ type kindUpgrader struct {
 	// poolFree returns the plugin's free pool instances; ok is false when
 	// unknown (then the ask goes ahead). nil means the plugin manager.
 	poolFree func(r *KindResolver, pluginID string) (free int, ok bool)
+	// verify opens a lead the way a press would; nil means r.verifyLeadOpen.
+	verify func(ctx context.Context, r *KindResolver, job *upgradeJob, lead core.PlayableSource) error
+
+	verifying map[resolveFlightKey]context.CancelCauseFunc // running verification opens, by item
 }
 
 type upgradeJob struct {
@@ -98,6 +118,67 @@ func (u *kindUpgrader) poolRoom(r *KindResolver, pluginID string) bool {
 		}
 	}
 	return !ok || free >= kindUpgradeMinFreeInstances
+}
+
+// notePress cancels the verification open of an item a press just started to
+// open, so the press does not compete with it.
+func (u *kindUpgrader) notePress(ref core.ItemRef, partIdx *int) {
+	u.mu.Lock()
+	cancel := u.verifying[flightKeyForItem(ref, partIdx)]
+	u.mu.Unlock()
+	if cancel != nil {
+		cancel(errUpgradePress)
+	}
+}
+
+// verifyLead opens the lead in the background and closes it again. It returns
+// nil when the lead opened and passed the press's own checks, errUpgradePress
+// when a press of the same item started meanwhile (not a failure of the lead).
+func (u *kindUpgrader) verifyLead(stop context.Context, r *KindResolver, job *upgradeJob, lead core.PlayableSource) error {
+	ctx, cancel := context.WithCancelCause(context.WithoutCancel(job.base))
+	defer cancel(nil)
+	ctx, tcancel := context.WithTimeout(ctx, kindUpgradeVerifyCap)
+	defer tcancel()
+	stopWatch := context.AfterFunc(stop, func() { cancel(context.Canceled) })
+	defer stopWatch()
+	u.mu.Lock()
+	if u.verifying == nil {
+		u.verifying = make(map[resolveFlightKey]context.CancelCauseFunc)
+	}
+	u.verifying[job.fk] = cancel
+	u.mu.Unlock()
+	defer func() {
+		u.mu.Lock()
+		delete(u.verifying, job.fk)
+		u.mu.Unlock()
+	}()
+	var err error
+	if u.verify != nil {
+		err = u.verify(ctx, r, job, lead)
+	} else {
+		err = r.verifyLeadOpen(ctx, job, lead)
+	}
+	if err != nil && errors.Is(context.Cause(ctx), errUpgradePress) {
+		return errUpgradePress
+	}
+	return err
+}
+
+// verifyLeadOpen is the narrowest press open of one candidate: kindstream.Open
+// with the press's own deps (probe and duration check included). It does not
+// go through openItemByteSourceExcluding, so it never saves a winner, never
+// notes or reads the item's refused memory and records no stats decision; it
+// creates no playback session; the byte source is closed at once.
+func (r *KindResolver) verifyLeadOpen(ctx context.Context, job *upgradeJob, lead core.PlayableSource) error {
+	ctx = context.WithValue(ctx, upgradeVerifyKey{}, true)
+	deps := r.kindstreamDeps(ctx, job.rec, job.lib, job.item, job.partIdx, &skippedSources{})
+	openCtx, cancel := withHardTimeout(ctx, r.candidateOpenTimeout)
+	defer cancel()
+	bs, err := kindstream.Open(openCtx, lead, deps)
+	if err != nil {
+		return err
+	}
+	return bs.Close()
 }
 
 func (u *kindUpgrader) wait(ctx context.Context, d time.Duration) error {
@@ -263,6 +344,8 @@ func (u *kindUpgrader) runJob(stop context.Context, r *KindResolver, job *upgrad
 		return
 	}
 	var lead []core.PlayableSource
+	var verifiedAt time.Time
+	failedLeads := map[string]bool{} // leads that failed verification in this loop
 	asks := 0
 	for asks < kindUpgradeMaxAsks && u.clock().Sub(start) < kindUpgradeTotal && stop.Err() == nil {
 		// A press of this plugin is resolving, or the plugin's pool is
@@ -279,9 +362,25 @@ func (u *kindUpgrader) runJob(stop context.Context, r *KindResolver, job *upgrad
 		// ask with no result, never a lead.
 		if err == nil && res.pendingFallback == nil {
 			cands := r.filterAndOrderCandidates(res.sources, job.item.Title, nil)
-			if len(cands) > 0 && !cands[0].Provisional && !sameWinner(cands[0], job.winner, job.item.Title) {
-				lead = res.sources
-				break
+			if len(cands) > 0 && !cands[0].Provisional && !sameWinner(cands[0], job.winner, job.item.Title) &&
+				!failedLeads[leadKey(cands[0], job.item.Title)] {
+				// Verify before swap: the new lead must open like a press's would.
+				if !u.waitNoPress(stop, r, job, start) {
+					return
+				}
+				switch err := u.verifyLead(stop, r, job, cands[0]); {
+				case err == nil:
+					lead, verifiedAt = res.sources, u.clock()
+				case errors.Is(err, errUpgradePress):
+					// A press took over the item: not a verdict on the lead.
+					r.upgradeLog("kindresolver: upgrade verification cancelled by a press", "item", job.item.Ref)
+				default:
+					failedLeads[leadKey(cands[0], job.item.Title)] = true
+					r.logLeadFailed(job, cands[0], err)
+				}
+				if lead != nil {
+					break
+				}
 			}
 			if !anyProvisional(res.sources) {
 				r.upgradeLog("kindresolver: upgrade ask settled, nothing to release", "item", job.item.Ref, "asks", asks)
@@ -301,7 +400,7 @@ func (u *kindUpgrader) runJob(stop context.Context, r *KindResolver, job *upgrad
 	r.flightWG.Add(1)
 	go func() {
 		defer r.flightWG.Done()
-		u.release(stop, r, job, lead)
+		u.release(stop, r, job, lead, verifiedAt)
 	}()
 }
 
@@ -322,7 +421,7 @@ func (u *kindUpgrader) askOnce(stop context.Context, r *KindResolver, job *upgra
 // release replaces the lossy winner with the answer's list once no playback
 // session holds the part. Order matters: the winner row and the in-memory
 // candidates go first, so storing the new list cannot keep the old winner.
-func (u *kindUpgrader) release(stop context.Context, r *KindResolver, job *upgradeJob, sources []core.PlayableSource) {
+func (u *kindUpgrader) release(stop context.Context, r *KindResolver, job *upgradeJob, sources []core.PlayableSource, verifiedAt time.Time) {
 	waitStart := u.clock()
 	for r.partHeld(job.item, job.partIdx) {
 		if u.clock().Sub(waitStart) >= kindUpgradeReleaseGiveUp {
@@ -353,6 +452,16 @@ func (u *kindUpgrader) release(stop context.Context, r *KindResolver, job *upgra
 		r.upgradeLog("kindresolver: lossy winner dropped, the upgrade answer expired", "item", job.item.Ref)
 		return
 	}
+	// A link can expire during a long hold: open the lead again when the
+	// verification is old. Nothing is released unless it still opens.
+	if u.clock().Sub(verifiedAt) > kindUpgradeReverifyAfter {
+		if err := u.verifyLead(stop, r, job, cands[0]); err != nil {
+			if !errors.Is(err, errUpgradePress) {
+				r.logLeadFailed(job, cands[0], err)
+			}
+			return
+		}
+	}
 	title := job.item.Title
 	_ = r.items.InvalidatePartResolution(ctx, job.item.Ref, job.partIdx)
 	r.deleteCandidates(job.fk)
@@ -368,6 +477,36 @@ func (u *kindUpgrader) release(stop context.Context, r *KindResolver, job *upgra
 			"lead", logredact.Source(cands[0].ID),
 		)
 	}
+}
+
+func (r *KindResolver) logLeadFailed(job *upgradeJob, lead core.PlayableSource, err error) {
+	if r != nil && r.log != nil {
+		r.log.Info("kindresolver: upgrade lead failed to open, keeping lossy winner",
+			"item", job.item.Ref,
+			"lead", logredact.Source(lead.ID),
+			"err", err,
+		)
+	}
+}
+
+// leadKey identifies a lead across answers: its release id, else its source id.
+func leadKey(src core.PlayableSource, title string) string {
+	if id := playableSourceRelease(src, title).ID; id != "" {
+		return id
+	}
+	return src.ID
+}
+
+// waitNoPress holds the verification back while a press of the plugin is
+// resolving (the ask's skip rule, applied to the open too). It reports false
+// when the loop should end (shutdown or the loop's total time spent).
+func (u *kindUpgrader) waitNoPress(stop context.Context, r *KindResolver, job *upgradeJob, start time.Time) bool {
+	for r.playFlightInFlight(job.rec.PluginID) {
+		if u.clock().Sub(start) >= kindUpgradeTotal || u.wait(stop, kindUpgradeSkipWait) != nil {
+			return false
+		}
+	}
+	return stop.Err() == nil
 }
 
 // partHeld reports whether a playback session holds the item or its part. An
