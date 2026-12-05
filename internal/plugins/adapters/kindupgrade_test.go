@@ -612,23 +612,32 @@ func TestUpgradeQueueDedupAndCap(t *testing.T) {
 	g.r.flightWG.Wait()
 }
 
-// An item that waited longer than the queue TTL is dropped, not asked.
+// An item that waited longer than the queue TTL is dropped, not asked. The
+// first loop is held inside its ask until the second item is queued, so the
+// order of events does not depend on scheduling.
 func TestUpgradeQueueItemExpires(t *testing.T) {
 	g := newUpgradeRig(t)
 	mp3 := upSrc("mp3", true)
 	var asked []string
-	var once sync.Once
+	entered := make(chan struct{})
+	bQueued := make(chan struct{})
 	g.r.upgrader.ask = func(ctx context.Context, _ *KindResolver, job *upgradeJob) (kindResolveResult, error) {
 		g.mu.Lock()
 		asked = append(asked, job.item.ID)
 		g.mu.Unlock()
-		once.Do(func() { g.advance(kindUpgradeQueueTTL + time.Second) }) // the first loop is slow
+		if job.item.ID == "a" {
+			close(entered)
+			<-bQueued
+			g.advance(kindUpgradeQueueTTL + time.Second) // the first loop is slow
+		}
 		return res()
 	}
 	rec := pluginitems.KindRecord{PluginID: "plugin.up"}
 	lib := core.Library{Key: "lib"}
 	g.r.upgrader.maybeStart(t.Context(), g.r, rec, lib, upItem("a"), nil, mp3)
+	<-entered
 	g.r.upgrader.maybeStart(t.Context(), g.r, rec, lib, upItem("b"), nil, mp3)
+	close(bQueued)
 	g.r.flightWG.Wait()
 	if len(asked) != 1 || asked[0] != "a" {
 		t.Fatalf("asked %v, want only a (b expired in the queue)", asked)
@@ -873,5 +882,102 @@ func TestUpgradeVerifyOpenHasNoSideEffects(t *testing.T) {
 	}
 	if len(r.upgrader.verifying) != 0 {
 		t.Fatal("verification left registered")
+	}
+}
+
+// The verification waits, uncounted, until the pool has two free instances.
+func TestUpgradeVerifyWaitsForPoolRoom(t *testing.T) {
+	g := newUpgradeRig(t)
+	item := upItem("a")
+	mp3 := upSrc("mp3", true)
+	g.saveWinner(item, mp3)
+	var checks atomic.Int32
+	g.r.upgrader.poolFree = func(*KindResolver, string) (int, bool) {
+		if n := checks.Add(1); n == 2 || n == 3 { // after the ask, before the open
+			return 1, true
+		}
+		return 2, true
+	}
+	g.answer = func(int) (kindResolveResult, error) { return res(upSrc("flac", false), mp3) }
+	g.start(item, mp3)
+	if g.askCount() != 1 || len(g.verifies) != 1 || checks.Load() < 4 {
+		t.Fatalf("asks=%d verifies=%v pool checks=%d", g.askCount(), g.verifies, checks.Load())
+	}
+	if g.sleeps[1] != kindUpgradeSkipWait || g.sleeps[2] != kindUpgradeSkipWait {
+		t.Fatalf("sleeps = %v, want two skip pauses before the verification", g.sleeps)
+	}
+}
+
+// A press that cancels the verification of an answer with no provisional
+// source left does not end the item's chance: it is queued once more, past
+// the cooldown, and a second cancellation does not queue a third run.
+func TestUpgradePressCancelRequeuesOnce(t *testing.T) {
+	for _, alwaysCancel := range []bool{false, true} {
+		g := newUpgradeRig(t)
+		item := upItem("a")
+		mp3 := upSrc("mp3", true)
+		g.saveWinner(item, mp3)
+		var logs bytes.Buffer
+		g.logTo(&logs)
+		g.verifyFn = func(ctx context.Context, _ core.PlayableSource) error {
+			if len(g.verifies) == 1 || alwaysCancel {
+				g.r.upgrader.notePress(item.Ref, nil)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}
+		g.answer = func(int) (kindResolveResult, error) { return res(upSrc("flac", false)) }
+		g.start(item, mp3)
+		retryWaits := 0
+		for _, d := range g.sleeps {
+			if d == kindUpgradePressRetryDelay {
+				retryWaits++
+			}
+		}
+		if retryWaits != 1 || g.askCount() != 2 || len(g.verifies) != 2 {
+			t.Fatalf("always=%v asks=%d verifies=%v sleeps=%v, want exactly one retry run", alwaysCancel, g.askCount(), g.verifies, g.sleeps)
+		}
+		if _, found := g.saved(item); found == !alwaysCancel {
+			t.Fatalf("always=%v: winner kept=%v", alwaysCancel, found)
+		}
+		if strings.Contains(logs.String(), "failed to open") {
+			t.Fatal("a press cancellation was counted as a failed lead")
+		}
+	}
+}
+
+// The release swaps in only the verified lead: when it expired during the
+// hold, the new lead is verified first, and nothing is released if that fails.
+func TestUpgradeReleaseVerifiesDifferentLead(t *testing.T) {
+	for _, secondFails := range []bool{false, true} {
+		g := newUpgradeRig(t)
+		g.r.now = g.r.upgrader.now
+		item := upItem("a")
+		mp3 := upSrc("mp3", true)
+		g.saveWinner(item, mp3)
+		g.held.Store(true)
+		first := upSrc("first", false)
+		first.ExpiresAt = g.r.upgrader.clock().Add(time.Minute).Unix()
+		second := upSrc("second", false)
+		g.verifyFn = func(_ context.Context, lead core.PlayableSource) error {
+			if lead.ID == "second" && secondFails {
+				return errors.New("cold")
+			}
+			return nil
+		}
+		g.onWait = func(n int) {
+			if n == 7 { // under 5 minutes of hold, but past the first lead's expiry
+				g.held.Store(false)
+			}
+		}
+		g.answer = func(int) (kindResolveResult, error) { return res(first, second, mp3) }
+		g.start(item, mp3)
+		if len(g.verifies) != 2 || g.verifies[0] != "first" || g.verifies[1] != "second" {
+			t.Fatalf("secondFails=%v: verified %v, want first then second", secondFails, g.verifies)
+		}
+		if _, found := g.saved(item); found != secondFails {
+			t.Fatalf("secondFails=%v: winner kept=%v", secondFails, found)
+		}
 	}
 }

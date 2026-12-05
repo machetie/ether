@@ -97,7 +97,15 @@ type upgradeJob struct {
 	fk      resolveFlightKey
 	base    context.Context // values of the play, never its cancellation
 	queued  time.Time       // when the job joined the queue
+	// retried marks the one re-queued run after a press cut a verification
+	// short; notBefore holds that run back until the press had time to settle.
+	retried   bool
+	notBefore time.Time
 }
+
+// kindUpgradePressRetryDelay is the wait before the one retry of an item whose
+// verification a press cancelled.
+const kindUpgradePressRetryDelay = 60 * time.Second
 
 func (u *kindUpgrader) clock() time.Time {
 	if u.now != nil {
@@ -303,23 +311,73 @@ func (u *kindUpgrader) queueRoomLocked(pluginID string, fk resolveFlightKey) boo
 // ones that waited too long. With nothing left (or after shutdown) it frees the
 // plugin's worker slot and returns nil, in one step under the lock so a
 // concurrent maybeStart either queues behind a live worker or starts a new one.
-func (u *kindUpgrader) nextJob(stop context.Context, pluginID string) *upgradeJob {
+func (u *kindUpgrader) nextJob(stop context.Context, pluginID string) (*upgradeJob, time.Duration) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	now := u.clock()
-	for stop.Err() == nil && len(u.queue[pluginID]) > 0 {
-		j := u.queue[pluginID][0]
-		u.queue[pluginID][0] = nil
-		u.queue[pluginID] = u.queue[pluginID][1:]
-		if now.Sub(j.queued) >= kindUpgradeQueueTTL {
-			continue
+	var wait time.Duration
+	for stop.Err() == nil {
+		q := u.queue[pluginID]
+		if len(q) == 0 {
+			break
 		}
-		u.last[j.fk] = now
-		return j
+		pick := -1
+		wait = 0
+		kept := q[:0]
+		for _, j := range q {
+			if now.Sub(j.queued) >= kindUpgradeQueueTTL {
+				continue
+			}
+			kept = append(kept, j)
+		}
+		for i := len(kept); i < len(q); i++ {
+			q[i] = nil
+		}
+		q = kept
+		u.queue[pluginID] = q
+		for i, j := range q {
+			if !now.Before(j.notBefore) {
+				pick = i
+				break
+			}
+			if d := j.notBefore.Sub(now); wait == 0 || d < wait {
+				wait = d
+			}
+		}
+		if pick >= 0 {
+			j := q[pick]
+			u.queue[pluginID] = append(q[:pick:pick], q[pick+1:]...)
+			u.last[j.fk] = now
+			return j, 0
+		}
+		if len(q) > 0 {
+			return nil, wait // only held-back retries: the worker waits for them
+		}
+		break
 	}
 	delete(u.queue, pluginID)
 	delete(u.running, pluginID)
-	return nil
+	return nil, 0
+}
+
+// requeueAfterPress queues one more run of an item whose verification a press
+// cancelled, bypassing the cooldown. A retry is never retried again.
+func (u *kindUpgrader) requeueAfterPress(stop context.Context, job *upgradeJob) {
+	if job.retried {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed || stop.Err() != nil || !u.queueRoomLocked(job.rec.PluginID, job.fk) {
+		return
+	}
+	retry := *job
+	now := u.clock()
+	retry.retried, retry.queued, retry.notBefore = true, now, now.Add(kindUpgradePressRetryDelay)
+	if u.queue == nil {
+		u.queue = make(map[string][]*upgradeJob)
+	}
+	u.queue[job.rec.PluginID] = append(u.queue[job.rec.PluginID], &retry)
 }
 
 func (r *KindResolver) upgradeLog(msg string, args ...any) {
@@ -334,7 +392,17 @@ func (u *kindUpgrader) worker(stop context.Context, r *KindResolver, job *upgrad
 	defer r.flightWG.Done()
 	for job != nil {
 		u.runJob(stop, r, job)
-		job = u.nextJob(stop, job.rec.PluginID)
+		pluginID := job.rec.PluginID
+		for job = nil; job == nil; {
+			next, wait := u.nextJob(stop, pluginID)
+			if next == nil && wait <= 0 {
+				return
+			}
+			if next == nil {
+				_ = u.wait(stop, wait) // on shutdown nextJob clears the queue
+			}
+			job = next
+		}
 	}
 }
 
@@ -345,6 +413,13 @@ func (u *kindUpgrader) runJob(stop context.Context, r *KindResolver, job *upgrad
 	}
 	var lead []core.PlayableSource
 	var verifiedAt time.Time
+	var verified core.PlayableSource
+	pressCut := false
+	defer func() {
+		if pressCut && lead == nil {
+			u.requeueAfterPress(stop, job)
+		}
+	}()
 	failedLeads := map[string]bool{} // leads that failed verification in this loop
 	asks := 0
 	for asks < kindUpgradeMaxAsks && u.clock().Sub(start) < kindUpgradeTotal && stop.Err() == nil {
@@ -370,9 +445,11 @@ func (u *kindUpgrader) runJob(stop context.Context, r *KindResolver, job *upgrad
 				}
 				switch err := u.verifyLead(stop, r, job, cands[0]); {
 				case err == nil:
-					lead, verifiedAt = res.sources, u.clock()
+					lead, verified, verifiedAt = res.sources, cands[0], u.clock()
 				case errors.Is(err, errUpgradePress):
-					// A press took over the item: not a verdict on the lead.
+					// A press took over the item: not a verdict on the lead; the
+					// item gets one retry later.
+					pressCut = true
 					r.upgradeLog("kindresolver: upgrade verification cancelled by a press", "item", job.item.Ref)
 				default:
 					failedLeads[leadKey(cands[0], job.item.Title)] = true
@@ -400,7 +477,7 @@ func (u *kindUpgrader) runJob(stop context.Context, r *KindResolver, job *upgrad
 	r.flightWG.Add(1)
 	go func() {
 		defer r.flightWG.Done()
-		u.release(stop, r, job, lead, verifiedAt)
+		u.release(stop, r, job, lead, verified, verifiedAt)
 	}()
 }
 
@@ -421,7 +498,7 @@ func (u *kindUpgrader) askOnce(stop context.Context, r *KindResolver, job *upgra
 // release replaces the lossy winner with the answer's list once no playback
 // session holds the part. Order matters: the winner row and the in-memory
 // candidates go first, so storing the new list cannot keep the old winner.
-func (u *kindUpgrader) release(stop context.Context, r *KindResolver, job *upgradeJob, sources []core.PlayableSource, verifiedAt time.Time) {
+func (u *kindUpgrader) release(stop context.Context, r *KindResolver, job *upgradeJob, sources []core.PlayableSource, verified core.PlayableSource, verifiedAt time.Time) {
 	waitStart := u.clock()
 	for r.partHeld(job.item, job.partIdx) {
 		if u.clock().Sub(waitStart) >= kindUpgradeReleaseGiveUp {
@@ -452,9 +529,14 @@ func (u *kindUpgrader) release(stop context.Context, r *KindResolver, job *upgra
 		r.upgradeLog("kindresolver: lossy winner dropped, the upgrade answer expired", "item", job.item.Ref)
 		return
 	}
-	// A link can expire during a long hold: open the lead again when the
-	// verification is old. Nothing is released unless it still opens.
-	if u.clock().Sub(verifiedAt) > kindUpgradeReverifyAfter {
+	// Only the lead that was verified may be swapped in unchecked. A different
+	// lead (the verified one expired) or an old verification is opened again;
+	// nothing is released unless it opens.
+	if leadKey(cands[0], job.item.Title) != leadKey(verified, job.item.Title) ||
+		u.clock().Sub(verifiedAt) > kindUpgradeReverifyAfter {
+		if !u.waitNoPress(stop, r, job, u.clock()) {
+			return
+		}
 		if err := u.verifyLead(stop, r, job, cands[0]); err != nil {
 			if !errors.Is(err, errUpgradePress) {
 				r.logLeadFailed(job, cands[0], err)
@@ -501,7 +583,7 @@ func leadKey(src core.PlayableSource, title string) string {
 // resolving (the ask's skip rule, applied to the open too). It reports false
 // when the loop should end (shutdown or the loop's total time spent).
 func (u *kindUpgrader) waitNoPress(stop context.Context, r *KindResolver, job *upgradeJob, start time.Time) bool {
-	for r.playFlightInFlight(job.rec.PluginID) {
+	for r.playFlightInFlight(job.rec.PluginID) || !u.poolRoom(r, job.rec.PluginID) {
 		if u.clock().Sub(start) >= kindUpgradeTotal || u.wait(stop, kindUpgradeSkipWait) != nil {
 			return false
 		}
