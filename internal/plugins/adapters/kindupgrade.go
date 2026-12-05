@@ -31,6 +31,8 @@ const (
 	// the part's playback sessions to end before a release.
 	kindUpgradeReleaseEvery  = 15 * time.Second
 	kindUpgradeReleaseGiveUp = 30 * time.Minute
+	// kindUpgradeMinFreeInstances is the plugin pool headroom an ask needs.
+	kindUpgradeMinFreeInstances = 2
 	// kindUpgradeMaxTracked bounds the items remembered for the cooldown.
 	kindUpgradeMaxTracked = 512
 	// kindUpgradeDBTimeout bounds the store calls of a release.
@@ -55,6 +57,9 @@ type kindUpgrader struct {
 	now   func() time.Time
 	sleep func(ctx context.Context, d time.Duration) error
 	ask   func(ctx context.Context, r *KindResolver, job *upgradeJob) (kindResolveResult, error)
+	// poolFree returns the plugin's free pool instances; ok is false when
+	// unknown (then the ask goes ahead). nil means the plugin manager.
+	poolFree func(r *KindResolver, pluginID string) (free int, ok bool)
 }
 
 type upgradeJob struct {
@@ -72,6 +77,20 @@ func (u *kindUpgrader) clock() time.Time {
 		return u.now()
 	}
 	return time.Now()
+}
+
+// poolRoom reports whether the plugin's pool has headroom for an ask beside
+// the presses: at least kindUpgradeMinFreeInstances free instances.
+func (u *kindUpgrader) poolRoom(r *KindResolver, pluginID string) bool {
+	free, ok := 0, false
+	if u.poolFree != nil {
+		free, ok = u.poolFree(r, pluginID)
+	} else if r.mgr != nil {
+		if st, found := r.mgr.PoolStats(pluginID); found {
+			free, ok = st.Size-st.InUse, true
+		}
+	}
+	return !ok || free >= kindUpgradeMinFreeInstances
 }
 
 func (u *kindUpgrader) wait(ctx context.Context, d time.Duration) error {
@@ -189,9 +208,9 @@ func (u *kindUpgrader) run(stop context.Context, r *KindResolver, job *upgradeJo
 	var lead []core.PlayableSource
 	asks := 0
 	for asks < kindUpgradeMaxAsks && u.clock().Sub(start) < kindUpgradeTotal && stop.Err() == nil {
-		// A press of this plugin is resolving: do not compete with it, and
-		// do not count the ask.
-		if r.playFlightInFlight(job.rec.PluginID) {
+		// A press of this plugin is resolving, or the plugin's pool is
+		// nearly full: do not compete with presses, and do not count the ask.
+		if r.playFlightInFlight(job.rec.PluginID) || !u.poolRoom(r, job.rec.PluginID) {
 			if u.wait(stop, kindUpgradeSkipWait) != nil {
 				return
 			}
@@ -258,13 +277,19 @@ func (u *kindUpgrader) release(stop context.Context, r *KindResolver, job *upgra
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(job.base), kindUpgradeDBTimeout)
 	defer cancel()
-	cands := r.filterAndOrderCandidates(sources, job.item.Title, nil)
-	if len(cands) == 0 || cands[0].Provisional || sameWinner(cands[0], job.winner, job.item.Title) {
-		return
-	}
 	// Another press saved a different winner meanwhile: leave it alone.
 	if cur, found, _, err := r.items.GetPartResolutionForOpen(ctx, job.item.Ref, job.partIdx); err != nil ||
 		(found && !sameWinner(cur, job.winner, job.item.Title)) {
+		return
+	}
+	cands := r.filterAndOrderCandidates(sources, job.item.Title, nil)
+	if len(cands) == 0 || cands[0].Provisional || sameWinner(cands[0], job.winner, job.item.Title) {
+		// The answer went stale while a session held the part (its sources
+		// expired). Drop the lossy winner and the cached list anyway, so the
+		// next press asks the plugin instead of replaying the lossy copy.
+		_ = r.items.InvalidatePartResolution(ctx, job.item.Ref, job.partIdx)
+		r.deleteCandidates(job.fk)
+		r.upgradeLog("kindresolver: lossy winner dropped, the upgrade answer expired", "item", job.item.Ref)
 		return
 	}
 	title := job.item.Title

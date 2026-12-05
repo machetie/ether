@@ -643,3 +643,71 @@ func TestKindResolverUpgradeAskWire(t *testing.T) {
 		t.Fatalf("client.upgrade per call = %v, want [true false] (ask stored nothing a press could reuse)", g.upgrades)
 	}
 }
+
+// The whole path from a real open: a provisional winner is served and saved,
+// the loop asks once more (client.upgrade, one plugin call), waits while a
+// session holds the track's key, then releases when it ends. The first open's
+// media keeps reading the old copy, and the next open serves the new lead.
+func TestKindResolverUpgradeEndToEnd(t *testing.T) {
+	prov := refusedGoodSource()
+	prov.Provisional = true
+	better := refusedGoodSource()
+	better.ID = "better-copy"
+	better.Release = &core.ReleaseHint{InfoHash: refusedHashOther, File: "other.bin"}
+	g := newRefusedRig(t, func(call int, _ []string) (int, core.KindResolveResponse) {
+		if call == 1 {
+			return http.StatusOK, sourcesOf(prov)
+		}
+		return http.StatusOK, sourcesOf(better, prov)
+	})
+	var mu sync.Mutex
+	var checked []core.RatingKey
+	g.kr.SetUpgradeSeams(
+		func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
+		func(k core.RatingKey) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			checked = append(checked, k)
+			return len(checked) <= 2 // a session holds the track for two checks
+		})
+
+	m, err := g.kr.OpenKindExcluding(context.Background(), g.viewer, g.key, nil, nil)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	g.kr.WaitUpgrades()
+	if g.calls() != 2 {
+		t.Fatalf("plugin calls = %d, want the press and one ask", g.calls())
+	}
+	g.mu.Lock()
+	ups := slices.Clone(g.upgrades)
+	g.mu.Unlock()
+	if len(ups) != 2 || ups[0] || !ups[1] {
+		t.Fatalf("client.upgrade per call = %v, want [false true]", ups)
+	}
+	mu.Lock()
+	n := len(checked)
+	for _, k := range checked {
+		if k != g.key {
+			t.Errorf("held check for key %v, want the track's key %v", k, g.key)
+		}
+	}
+	mu.Unlock()
+	if n != 3 {
+		t.Fatalf("held checks = %d, want 3 (held twice, then free)", n)
+	}
+	// The playing media is untouched by the release.
+	got, err := io.ReadAll(io.NewSectionReader(m.ReaderAt, 0, m.Size))
+	if err != nil || string(got) != "GOOD-COPY-BYTES" {
+		t.Fatalf("first open reads %q, %v after the release, want its own copy", got, err)
+	}
+	_ = m.Closer.Close()
+	// The next open serves the new lead from the stored list: no new call.
+	next, err := g.open(t, context.Background(), nil)
+	if err != nil || next != "OTHER-COPY-BYTES" {
+		t.Fatalf("next open = %q, %v, want the new lead", next, err)
+	}
+	if g.calls() != 2 {
+		t.Fatalf("next open called the plugin again (%d calls)", g.calls())
+	}
+}

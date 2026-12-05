@@ -46,3 +46,13 @@ func (r *KindResolver) UpgradeAsk(ctx context.Context, viewer *core.Viewer, key 
 	res, err := r.upgrader.askOnce(ctx, r, job)
 	return len(res.sources), err
 }
+
+// SetUpgradeSeams replaces the upgrade loop's sleep and the session-held
+// check, so a test runs the loop without real waits.
+func (r *KindResolver) SetUpgradeSeams(sleep func(context.Context, time.Duration) error, held func(core.RatingKey) bool) {
+	r.upgrader.sleep = sleep
+	r.keyHeld = held
+}
+
+// WaitUpgrades blocks until every upgrade loop has ended.
+func (r *KindResolver) WaitUpgrades() { r.flightWG.Wait() }

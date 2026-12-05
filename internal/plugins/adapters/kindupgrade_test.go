@@ -457,3 +457,53 @@ func TestUpgradeStopsOnClose(t *testing.T) {
 	// After shutdown nothing starts.
 	r.upgrader.maybeStart(t.Context(), r, pluginitems.KindRecord{PluginID: "q"}, core.Library{}, upItem("b"), nil, upSrc("mp3", true))
 }
+
+// A lead that expires while a session holds the part is not stored, but the
+// lossy winner and its cached list are dropped so the next press resolves.
+func TestUpgradeStaleLeadAfterHoldDropsWinner(t *testing.T) {
+	g := newUpgradeRig(t)
+	g.r.now = g.r.upgrader.now
+	item := upItem("a")
+	mp3 := upSrc("mp3", true)
+	g.saveWinner(item, mp3)
+	g.r.storeCandidates(flightKeyForItem(item.Ref, nil), []core.PlayableSource{mp3})
+	g.held.Store(true)
+	flac := upSrc("flac", false)
+	flac.ExpiresAt = g.r.upgrader.clock().Add(time.Minute).Unix()
+	g.answer = func(int) (kindResolveResult, error) { return res(flac, mp3) }
+	g.onWait = func(n int) {
+		if n == 7 { // 5 s + six 15 s re-checks: the lead is stale
+			g.held.Store(false)
+		}
+	}
+	g.start(item, mp3)
+	if _, found := g.saved(item); found {
+		t.Fatal("lossy winner still saved after a stale release")
+	}
+	if _, ok, _ := g.r.cachedCandidatesFor(t.Context(), item, nil); ok {
+		t.Fatal("lossy candidates still cached after a stale release")
+	}
+}
+
+// An ask waits, uncounted, until the plugin's pool has two free instances.
+func TestUpgradeSkipsWhilePoolBusy(t *testing.T) {
+	g := newUpgradeRig(t)
+	item := upItem("a")
+	mp3 := upSrc("mp3", true)
+	g.saveWinner(item, mp3)
+	var checks atomic.Int32
+	g.r.upgrader.poolFree = func(_ *KindResolver, id string) (int, bool) {
+		if id != "plugin.up" {
+			t.Errorf("pool asked for %q", id)
+		}
+		if checks.Add(1) <= 2 {
+			return 1, true
+		}
+		return 2, true
+	}
+	g.answer = func(int) (kindResolveResult, error) { return res(upSrc("flac", false), mp3) }
+	g.start(item, mp3)
+	if g.askCount() != 1 || len(g.sleeps) < 3 || g.sleeps[1] != kindUpgradeSkipWait || g.sleeps[2] != kindUpgradeSkipWait {
+		t.Fatalf("asks=%d sleeps=%v, want two uncounted skips then one ask", g.askCount(), g.sleeps)
+	}
+}
