@@ -436,7 +436,7 @@ func (u *kindUpgrader) runJob(stop context.Context, r *KindResolver, job *upgrad
 		// A pending answer (an error, or a mixed reply with a fallback) is an
 		// ask with no result, never a lead.
 		if err == nil && res.pendingFallback == nil {
-			cands := r.filterAndOrderCandidates(res.sources, job.item.Title, nil)
+			cands := r.filterAndOrderCandidates(job.rec.PluginID, res.sources, job.item.Title, nil)
 			if len(cands) > 0 && !cands[0].Provisional && !sameWinner(cands[0], job.winner, job.item.Title) &&
 				!failedLeads[leadKey(cands[0], job.item.Title)] {
 				// Verify before swap: the new lead must open like a press's would.
@@ -519,7 +519,7 @@ func (u *kindUpgrader) release(stop context.Context, r *KindResolver, job *upgra
 		(found && !sameWinner(cur, job.winner, job.item.Title)) {
 		return
 	}
-	cands := r.filterAndOrderCandidates(sources, job.item.Title, nil)
+	cands := r.filterAndOrderCandidates(job.rec.PluginID, sources, job.item.Title, nil)
 	if len(cands) == 0 || cands[0].Provisional || sameWinner(cands[0], job.winner, job.item.Title) {
 		// The answer went stale while a session held the part (its sources
 		// expired). Drop the lossy winner and the cached list anyway, so the

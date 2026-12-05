@@ -877,7 +877,7 @@ func TestUpgradeVerifyOpenHasNoSideEffects(t *testing.T) {
 	if c, ok := r.cachedCandidates(fk); !ok || len(c) != 1 || c[0].ID != "mp3" {
 		t.Fatal("candidates changed by a verification open")
 	}
-	if ids := r.refused.get(refusedKey("plugin.up", item.ID, nil), r.refusedNow()); len(ids) != 0 {
+	if ids := r.refused.get(refusedKey(item.Ref, nil), r.refusedNow()); len(ids) != 0 {
 		t.Fatalf("refused memory changed: %v", ids)
 	}
 	if len(r.upgrader.verifying) != 0 {
