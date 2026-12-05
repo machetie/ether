@@ -894,7 +894,7 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	}
 	// Kind resolvers and Play cache hints may have a smaller caller budget
 	// than their route's normal slice. Keep scheduled route grants intact.
-	boundToCaller := isPendingResolverRoute(req.Path) || wasm.OptionalCallPath(req.Path)
+	boundToCaller := isPendingResolverRoute(req.Path) || wasm.OptionalCallPath(req.Path) || isSourceCallerBoundRoute(req.Path)
 	if cd, ok := ctx.Deadline(); ok && boundToCaller && !req.CacheHintSearch {
 		if left := cd.Sub(start); left > 0 {
 			deadline = min(deadline, left)

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 )
 
 const ResolverTotal = 25 * time.Second
@@ -69,6 +70,14 @@ func (r Response) PendingFallback() func() error {
 // CallSingleSlice makes one guest call without polling or launching a pending job.
 func (m *Manager) CallSingleSlice(ctx context.Context, pluginID string, req Request) (Response, error) {
 	return m.callOnce(ctx, pluginID, req)
+}
+
+// isSourceCallerBoundRoute reports the stream_source routes a viewer waits on
+// (search, file listing, open). Like kind resolvers they advertise the caller's
+// remaining time to the guest instead of a full slice.
+func isSourceCallerBoundRoute(path string) bool {
+	p, _, _ := strings.Cut(path, "?")
+	return wasm.IsSourceSearchPath(p) || strings.HasPrefix(p, "/ether/open/")
 }
 
 func isPendingResolverRoute(path string) bool {
