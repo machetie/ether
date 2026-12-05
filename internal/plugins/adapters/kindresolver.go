@@ -3135,7 +3135,9 @@ func (r *KindResolver) savedWinnerForOpen(ctx context.Context, item core.KindIte
 	// saved source's own expiry.
 	expired = expired || (src.ExpiresAt > 0 && r.now().Unix() >= src.ExpiresAt)
 	if expired {
-		ok = r.canReuseVaultedSource(src)
+		// A provisional winner is not reopened past its expiry: one resolve
+		// lets the plugin offer the better copy it was still looking for.
+		ok = r.canReuseVaultedSource(src) && !src.Provisional
 	} else {
 		ok = !r.usenetPlaybackFailed(src)
 	}

@@ -3839,7 +3839,8 @@ func (s *Service) SavePartCandidates(ctx context.Context, ref core.ItemRef, part
 	).Scan(&savedPattern, &savedJSON, &savedNeg); qerr == nil && savedNeg == 0 &&
 		savedPattern != "" && savedJSON != "" && savedJSON != "{}" {
 		var saved core.PlayableSource
-		if json.Unmarshal([]byte(savedJSON), &saved) == nil && !candidatesHoldSource(saved, sources, same) {
+		if json.Unmarshal([]byte(savedJSON), &saved) == nil &&
+			(!candidatesHoldSource(saved, sources, same) || provisionalSupersededBy(saved, sources[0], same)) {
 			dropSrc = savedJSON
 		}
 	}
@@ -3861,6 +3862,22 @@ ON CONFLICT(item_ref) DO UPDATE SET
 
 // savePartCandidatesAfterRead is a test hook run between the read and the write.
 var savePartCandidatesAfterRead func()
+
+// provisionalSupersededBy reports whether a provisional saved winner should
+// give way to a new list led by lead: the lead is not provisional and is not
+// the saved source itself.
+func provisionalSupersededBy(saved, lead core.PlayableSource, same func(saved, cand core.PlayableSource) bool) bool {
+	if !saved.Provisional || lead.Provisional {
+		return false
+	}
+	if saved.ID == "" && same == nil {
+		return false // cannot be compared, kept like candidatesHoldSource
+	}
+	if saved.ID != "" && lead.ID == saved.ID {
+		return false
+	}
+	return same == nil || !same(saved, lead)
+}
 
 // candidatesHoldSource reports whether the saved winner is still offered by
 // cands. A saved source with no id and no matcher cannot be compared, so it is

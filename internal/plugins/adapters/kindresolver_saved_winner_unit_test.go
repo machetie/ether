@@ -89,3 +89,50 @@ func TestReopenableSavedWinnerRule(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// An expired provisional winner is not reopened from the vault, so one resolve
+// lets the plugin offer the better copy; a non-provisional one still is.
+func TestSavedWinnerExpiredProvisionalNotReopened(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	items, err := pluginitems.New(ctx, db, pluginitems.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewKindResolver(KindResolverDeps{Items: items, PluginNZBs: savedWinnerNZBStub{}})
+	t.Cleanup(r.Close)
+
+	nzb := core.PlayableSource{ID: "nzb", Pattern: kindstream.PatternRelease, MIME: "audio/mpeg",
+		Release: &core.ReleaseHint{NZBURL: "https://idx.example/a.nzb"}}
+	prov := nzb
+	prov.Provisional = true
+	cases := []struct {
+		name    string
+		src     core.PlayableSource
+		expires int64
+		want    bool
+	}{
+		{"expired non-provisional", nzb, 1, true},
+		{"expired provisional", prov, 1, false},
+		{"fresh provisional is still reopened", prov, 0, true},
+		{"fresh non-provisional", nzb, 0, true},
+	}
+	for i, tc := range cases {
+		item := core.KindItem{Ref: core.NewItemRef("plugin.one", "music", string(rune('a'+i)))}
+		src := tc.src
+		src.ExpiresAt = tc.expires
+		if err := items.SavePartResolution(ctx, item.Ref, nil, src); err != nil {
+			t.Fatal(err)
+		}
+		got, ok, expired, err := r.savedWinnerForOpen(ctx, item, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok != tc.want || expired != (tc.expires != 0) {
+			t.Errorf("%s: ok=%v expired=%v, want ok=%v expired=%v", tc.name, ok, expired, tc.want, tc.expires != 0)
+		}
+		if tc.want && got.Provisional != src.Provisional {
+			t.Errorf("%s: provisional = %v, want %v", tc.name, got.Provisional, src.Provisional)
+		}
+	}
+}

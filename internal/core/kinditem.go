@@ -1003,6 +1003,13 @@ type PlayableSource struct {
 	// inequality, while exact sizes (false/omitted) remain strict.
 	SizeApproximate bool    `json:"sizeApproximate,omitempty"`
 	DurationSec     float64 `json:"durationSec,omitempty"`
+	// Provisional marks a source the plugin expects to replace with a better
+	// one (for example a lossy copy while a lossless search continues). It is
+	// per source and is saved with the winner. A provisional saved winner does
+	// not outlive its row's expiry through the vault-reuse rule, and is dropped
+	// when a new candidate list leads with a non-provisional source other than
+	// the saved one. Omitted or false keeps the ordinary rules.
+	Provisional bool `json:"provisional,omitempty"`
 	// DurationToleranceSec opts into open-time container duration verification:
 	// when both DurationSec and DurationToleranceSec are positive, Ether reads
 	// the container duration (reusing the durable release_probes cache when

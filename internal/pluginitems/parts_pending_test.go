@@ -270,3 +270,79 @@ func TestSavePartCandidatesKeepsWinnerSavedAfterTheRead(t *testing.T) {
 		t.Fatalf("candidates not updated: %+v %v", got, ok)
 	}
 }
+
+func TestSavePartCandidatesProvisionalWinner(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0)
+	s, _ := openTestService(t, Options{Now: func() time.Time { return now }})
+	if _, err := s.UpsertKind(ctx, "community.books", 10, sampleBookDecl(), false); err != nil {
+		t.Fatalf("UpsertKind: %v", err)
+	}
+	ref := core.NewItemRef("community.books", "book", "book-1")
+	flac := core.PlayableSource{ID: "flac", Pattern: "range", URL: "https://ex/a.flac"}
+	mp3 := core.PlayableSource{ID: "mp3", Pattern: "range", URL: "https://ex/a.mp3", Provisional: true}
+	plain := core.PlayableSource{ID: "plain", Pattern: "range", URL: "https://ex/p.mp3"}
+	winner := func() (core.PlayableSource, bool) {
+		w, ok, err := s.GetPartResolution(ctx, ref, nil)
+		if err != nil {
+			t.Fatalf("GetPartResolution: %v", err)
+		}
+		return w, ok
+	}
+	save := func(w core.PlayableSource) {
+		if err := s.SavePartResolution(ctx, ref, nil, w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cands := func(list ...core.PlayableSource) {
+		if err := s.SavePartCandidates(ctx, ref, nil, list, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// (v) the field round-trips through the saved winner row.
+	save(mp3)
+	if w, ok := winner(); !ok || !w.Provisional || w.ID != "mp3" {
+		t.Fatalf("round trip = (%+v, %v)", w, ok)
+	}
+	if w, ok, expired, err := s.GetPartResolutionForOpen(ctx, ref, nil); err != nil || !ok || expired || !w.Provisional {
+		t.Fatalf("for open = (%+v, %v, %v, %v)", w, ok, expired, err)
+	}
+	// (i) a FLAC-led list drops the provisional winner even though it lists it second.
+	cands(flac, mp3)
+	if w, ok := winner(); ok {
+		t.Fatalf("provisional winner %q survived a FLAC-led list", w.ID)
+	}
+	if got, ok, err := s.GetPartCandidates(ctx, ref, nil); err != nil || !ok || len(got) != 2 || got[0].ID != "flac" {
+		t.Fatalf("candidates = (%+v, %v, %v)", got, ok, err)
+	}
+	// (ii) a list still led by the provisional winner keeps it; so does a
+	// provisional lead other than the saved one.
+	save(mp3)
+	cands(mp3, flac)
+	if _, ok := winner(); !ok {
+		t.Fatal("provisional winner dropped by a list it still leads")
+	}
+	cands(core.PlayableSource{ID: "mp3b", Pattern: "range", URL: "https://ex/b.mp3", Provisional: true}, mp3)
+	if _, ok := winner(); !ok {
+		t.Fatal("provisional winner dropped by a provisional lead")
+	}
+	// A matcher that says the lead is the saved source keeps it.
+	cands2 := []core.PlayableSource{{ID: "renamed", Pattern: "range", URL: "https://ex/a.mp3"}}
+	if err := s.SavePartCandidates(ctx, ref, nil, cands2, func(a, b core.PlayableSource) bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := winner(); !ok {
+		t.Fatal("provisional winner dropped although the matcher says the lead is the saved source")
+	}
+	// (iii) a non-provisional winner follows the old rules: kept while listed, even behind a different lead.
+	save(plain)
+	cands(flac, plain)
+	if w, ok := winner(); !ok || w.ID != "plain" {
+		t.Fatalf("non-provisional winner = (%+v, %v), want kept", w, ok)
+	}
+	cands(flac)
+	if _, ok := winner(); ok {
+		t.Fatal("non-provisional winner omitted by the list survived")
+	}
+}
