@@ -333,3 +333,23 @@ func TestDisplayTitleForPluginMedia(t *testing.T) {
 		})
 	}
 }
+
+// HoldsKey tells the lossy-winner release whether any session holds a part.
+func TestHoldsKey(t *testing.T) {
+	rel := mkv("K1", 200000, 100*time.Second)
+	h := newHarness(t, []*fakeRelease{rel}, nil)
+	if h.m.HoldsKey(pluginKindKey) {
+		t.Fatal("held before any session")
+	}
+	ps, err := h.m.PrepareKind(context.Background(), owner, kindInput(rel), defaultCaps("kind-1"))
+	if err != nil {
+		t.Fatalf("PrepareKind: %v", err)
+	}
+	if !h.m.HoldsKey(pluginKindKey) || h.m.HoldsKey(pluginKindKey+1) {
+		t.Fatal("HoldsKey must be true for the session's key only")
+	}
+	h.m.Stop(ps.ID)
+	if h.m.HoldsKey(pluginKindKey) {
+		t.Fatal("held after the session stopped")
+	}
+}

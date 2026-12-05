@@ -33,3 +33,16 @@ func SetExpansionErrorCooldown(d time.Duration) (restore func()) {
 func (r *KindResolver) OpenReleaseSource(ctx context.Context, src core.PlayableSource) (core.MediaSource, error) {
 	return r.openReleaseForSourceWithCategory(ctx, src, "", 0, nil)
 }
+
+// UpgradeAsk makes one background upgrade ask for the item the way the
+// upgrade loop does and returns how many sources the answer had.
+func (r *KindResolver) UpgradeAsk(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (int, error) {
+	item, lib, rec, err := r.loadAuthorized(ctx, viewer, key)
+	if err != nil {
+		return 0, err
+	}
+	part, _ := singlePartIndex(item)
+	job := &upgradeJob{rec: rec, lib: lib, item: item, partIdx: part, base: ctx}
+	res, err := r.upgrader.askOnce(ctx, r, job)
+	return len(res.sources), err
+}

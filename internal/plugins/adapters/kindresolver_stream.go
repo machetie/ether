@@ -164,6 +164,7 @@ func (r *KindResolver) Close() {
 	if r == nil {
 		return
 	}
+	r.upgrader.shutdown()
 	r.flightMu.Lock()
 	r.flightClosed = true
 	for _, flight := range r.flights {

@@ -115,12 +115,15 @@ type KindResolverDeps struct {
 	Debrid        DebridSourceBackend
 	Engine        core.Engine
 	UsenetServing func() bool
-	Now           func() time.Time
-	HTTP          *http.Client
-	Authorize     func(ctx context.Context, viewer *core.Viewer, key core.RatingKey) error
-	ProbeCache    MediaProbeCache
-	ProbeStream   func(ctx context.Context, inputURL string) (*core.MediaInfo, error)
-	Logger        *slog.Logger
+	// KindKeyHeld reports whether a playback session holds the RatingKey. The
+	// lossy-winner release waits until no session holds the part.
+	KindKeyHeld func(core.RatingKey) bool
+	Now         func() time.Time
+	HTTP        *http.Client
+	Authorize   func(ctx context.Context, viewer *core.Viewer, key core.RatingKey) error
+	ProbeCache  MediaProbeCache
+	ProbeStream func(ctx context.Context, inputURL string) (*core.MediaInfo, error)
+	Logger      *slog.Logger
 	// Optional release-open budget overrides (0 uses sensible production defaults).
 	NZBFetchTimeout      time.Duration
 	EngineOpenTimeout    time.Duration
@@ -160,6 +163,12 @@ type resolveFlight struct {
 	err     error
 	keep    bool
 	expires time.Time
+
+	// pluginID, play and upgrade let the upgrade driver see whether a press
+	// of the plugin is resolving (see playFlightInFlight).
+	pluginID string
+	play     bool
+	upgrade  bool
 }
 
 type cachedKindCandidates struct {
@@ -184,6 +193,7 @@ type KindResolver struct {
 	debrid               DebridSourceBackend
 	engine               core.Engine
 	usenetServing        func() bool
+	keyHeld              func(core.RatingKey) bool
 	now                  func() time.Time
 	http                 *http.Client
 	authorize            func(ctx context.Context, viewer *core.Viewer, key core.RatingKey) error
@@ -203,6 +213,9 @@ type KindResolver struct {
 	flights      map[resolveFlightKey]*resolveFlight
 	flightClosed bool
 	flightWG     sync.WaitGroup
+
+	// upgrader runs the background asks that follow a provisional winner.
+	upgrader kindUpgrader
 
 	candMu          sync.Mutex
 	candCache       map[resolveFlightKey]cachedKindCandidates
@@ -302,6 +315,7 @@ func NewKindResolver(deps KindResolverDeps) *KindResolver {
 		debrid:               deps.Debrid,
 		engine:               deps.Engine,
 		usenetServing:        deps.UsenetServing,
+		keyHeld:              deps.KindKeyHeld,
 		usenetVerdicts:       usenetVerdicts,
 		now:                  nowFn,
 		http:                 hc,
@@ -3220,6 +3234,9 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 		}
 		if save && r.items != nil {
 			_ = r.items.SavePartResolution(ctx, item.Ref, partIdx, winning)
+			if winning.Provisional {
+				r.upgrader.maybeStart(ctx, r, rec, lib, item, partIdx, winning)
+			}
 		}
 		return bs, winning, nil
 	}
@@ -3259,6 +3276,9 @@ func (r *KindResolver) openItemByteSourceExcluding(ctx context.Context, rec plug
 					if !expired {
 						_ = r.items.SavePartResolution(ctx, item.Ref, partIdx, cachedSrc)
 					}
+				}
+				if cachedSrc.Provisional {
+					r.upgrader.maybeStart(ctx, r, rec, lib, item, partIdx, cachedSrc)
 				}
 				return bs, cachedSrc, nil
 			}
@@ -3972,8 +3992,12 @@ func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.Ki
 	}
 	var clientMap map[string]any
 	hostRefused, _ := ctx.Value(hostRefusedKey{}).([]string)
-	if len(accept) > 0 || len(exclude) > 0 || len(hostRefused) > 0 {
-		clientMap = make(map[string]any, 3)
+	upgradeAsk, _ := ctx.Value(upgradeAskKey{}).(bool)
+	if len(accept) > 0 || len(exclude) > 0 || len(hostRefused) > 0 || upgradeAsk {
+		clientMap = make(map[string]any, 4)
+		if upgradeAsk {
+			clientMap["upgrade"] = true
+		}
 		if len(accept) > 0 {
 			clientMap["accept"] = accept
 		}
@@ -4011,7 +4035,12 @@ func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.Ki
 	if !item.Playable {
 		unit.parent = ""
 	}
-	releaseUnit, err := r.acquireResolveUnit(ctx, unit)
+	releaseUnit := func() {}
+	if !upgradeAsk {
+		// An upgrade ask never takes the unit gate: a press of a sibling
+		// track must not wait behind it.
+		releaseUnit, err = r.acquireResolveUnit(ctx, unit)
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return kindResolveResult{}, err

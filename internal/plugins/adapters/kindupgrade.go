@@ -1,0 +1,324 @@
+package adapters
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/pluginitems"
+)
+
+const (
+	// kindUpgradeFirstDelay is the wait between serving a provisional winner
+	// and the first upgrade ask.
+	kindUpgradeFirstDelay = 5 * time.Second
+	// kindUpgradeGap separates two asks of one loop.
+	kindUpgradeGap = 25 * time.Second
+	// kindUpgradeMaxAsks bounds the asks of one loop.
+	kindUpgradeMaxAsks = 4
+	// kindUpgradeCallCap caps one ask's plugin call (the guest is told it).
+	kindUpgradeCallCap = 9 * time.Second
+	// kindUpgradeCooldown is the least time between two loops for one item.
+	kindUpgradeCooldown = 10 * time.Minute
+	// kindUpgradeSkipWait is the pause after an ask is skipped because a
+	// press of the plugin is resolving.
+	kindUpgradeSkipWait = 5 * time.Second
+	// kindUpgradeTotal bounds one loop, skipped asks included.
+	kindUpgradeTotal = 10 * time.Minute
+	// kindUpgradeReleaseEvery and kindUpgradeReleaseGiveUp pace the wait for
+	// the part's playback sessions to end before a release.
+	kindUpgradeReleaseEvery  = 15 * time.Second
+	kindUpgradeReleaseGiveUp = 30 * time.Minute
+	// kindUpgradeMaxTracked bounds the items remembered for the cooldown.
+	kindUpgradeMaxTracked = 512
+	// kindUpgradeDBTimeout bounds the store calls of a release.
+	kindUpgradeDBTimeout = 10 * time.Second
+)
+
+// kindUpgrader drives the "upgrade ask" that follows a provisional winner: a
+// plugin marks a source `provisional` when it expects a better copy (FLAC),
+// and the host asks again in the background (client.upgrade=true) a few
+// times. When an answer is led by a non-provisional source the lossy winner is
+// released, once no playback session holds the part, so the next open takes
+// the new lead. The zero value is ready to use.
+type kindUpgrader struct {
+	mu      sync.Mutex
+	last    map[resolveFlightKey]time.Time // loop start per item, for the cooldown
+	running map[string]bool                // plugin id -> an ask loop is running
+	stop    context.Context
+	cancel  context.CancelFunc
+	closed  bool
+
+	// Test seams; nil means time.Now, a timer sleep and a real resolve flight.
+	now   func() time.Time
+	sleep func(ctx context.Context, d time.Duration) error
+	ask   func(ctx context.Context, r *KindResolver, job *upgradeJob) (kindResolveResult, error)
+}
+
+type upgradeJob struct {
+	rec     pluginitems.KindRecord
+	lib     core.Library
+	item    core.KindItem
+	partIdx *int
+	winner  core.PlayableSource
+	fk      resolveFlightKey
+	base    context.Context // values of the play, never its cancellation
+}
+
+func (u *kindUpgrader) clock() time.Time {
+	if u.now != nil {
+		return u.now()
+	}
+	return time.Now()
+}
+
+func (u *kindUpgrader) wait(ctx context.Context, d time.Duration) error {
+	if u.sleep != nil {
+		return u.sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// shutdown stops every loop; later maybeStart calls do nothing.
+func (u *kindUpgrader) shutdown() {
+	u.mu.Lock()
+	u.closed = true
+	cancel := u.cancel
+	u.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// maybeStart starts the upgrade loop for an item whose provisional winner was
+// just saved or reopened. It returns at once and never blocks the caller; it
+// starts nothing unless the winner is provisional, the open is a real play,
+// the item is out of cooldown and no other loop runs for the plugin.
+func (u *kindUpgrader) maybeStart(ctx context.Context, r *KindResolver, rec pluginitems.KindRecord, lib core.Library, item core.KindItem, partIdx *int, winner core.PlayableSource) {
+	if r == nil || r.items == nil || !winner.Provisional {
+		return
+	}
+	if core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) {
+		return
+	}
+	fk := flightKeyForItem(item.Ref, partIdx)
+	now := u.clock()
+
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed || u.running[rec.PluginID] {
+		return
+	}
+	if t, ok := u.last[fk]; ok && now.Sub(t) < kindUpgradeCooldown {
+		return
+	}
+	if u.last == nil {
+		u.last = make(map[resolveFlightKey]time.Time)
+	}
+	if len(u.last) >= kindUpgradeMaxTracked {
+		for k, t := range u.last {
+			if now.Sub(t) >= kindUpgradeCooldown {
+				delete(u.last, k)
+			}
+		}
+		if len(u.last) >= kindUpgradeMaxTracked {
+			return
+		}
+	}
+	r.flightMu.Lock()
+	if r.flightClosed {
+		r.flightMu.Unlock()
+		return
+	}
+	r.flightWG.Add(1)
+	r.flightMu.Unlock()
+
+	if u.stop == nil {
+		u.stop, u.cancel = context.WithCancel(context.Background())
+	}
+	if u.running == nil {
+		u.running = make(map[string]bool)
+	}
+	u.running[rec.PluginID] = true
+	u.last[fk] = now
+
+	if partIdx != nil {
+		part := *partIdx
+		partIdx = &part
+	}
+	// The ask carries the play's values but none of its marks: a press's
+	// preparing wait and host-refused ids must not leak into the ask.
+	base := context.WithoutCancel(ctx)
+	base = context.WithValue(base, preparingWaitKey{}, nil)
+	base = context.WithValue(base, hostRefusedKey{}, []string(nil))
+	job := &upgradeJob{rec: rec, lib: lib, item: item, partIdx: partIdx, winner: winner, fk: fk, base: base}
+	stop := u.stop
+	go u.run(stop, r, job)
+}
+
+func (u *kindUpgrader) freeSlot(pluginID string) {
+	u.mu.Lock()
+	delete(u.running, pluginID)
+	u.mu.Unlock()
+}
+
+func (r *KindResolver) upgradeLog(msg string, args ...any) {
+	if r != nil && r.log != nil {
+		r.log.Debug(msg, args...)
+	}
+}
+
+func (u *kindUpgrader) run(stop context.Context, r *KindResolver, job *upgradeJob) {
+	defer r.flightWG.Done()
+	slot := sync.OnceFunc(func() { u.freeSlot(job.rec.PluginID) })
+	defer slot()
+
+	start := u.clock()
+	if u.wait(stop, kindUpgradeFirstDelay) != nil {
+		return
+	}
+	var lead []core.PlayableSource
+	asks := 0
+	for asks < kindUpgradeMaxAsks && u.clock().Sub(start) < kindUpgradeTotal && stop.Err() == nil {
+		// A press of this plugin is resolving: do not compete with it, and
+		// do not count the ask.
+		if r.playFlightInFlight(job.rec.PluginID) {
+			if u.wait(stop, kindUpgradeSkipWait) != nil {
+				return
+			}
+			continue
+		}
+		asks++
+		res, err := u.askOnce(stop, r, job)
+		// A pending answer (an error, or a mixed reply with a fallback) is an
+		// ask with no result, never a lead.
+		if err == nil && res.pendingFallback == nil {
+			cands := r.filterAndOrderCandidates(res.sources, job.item.Title, nil)
+			if len(cands) > 0 && !cands[0].Provisional && !sameWinner(cands[0], job.winner, job.item.Title) {
+				lead = res.sources
+				break
+			}
+			if !anyProvisional(res.sources) {
+				r.upgradeLog("kindresolver: upgrade ask settled, nothing to release", "item", job.item.Ref, "asks", asks)
+				return
+			}
+		} else {
+			r.upgradeLog("kindresolver: upgrade ask had no result", "item", job.item.Ref, "asks", asks, "err", err)
+		}
+		if asks < kindUpgradeMaxAsks && u.wait(stop, kindUpgradeGap) != nil {
+			return
+		}
+	}
+	if lead == nil {
+		return
+	}
+	slot() // a pending release must not hold the plugin's ask slot
+	u.release(stop, r, job, lead)
+}
+
+func (u *kindUpgrader) askOnce(stop context.Context, r *KindResolver, job *upgradeJob) (kindResolveResult, error) {
+	ctx := core.WithIndexerPurpose(job.base, core.IndexerPurposeOther)
+	ctx = context.WithValue(ctx, resolveCallCapKey{}, kindUpgradeCallCap)
+	ctx = context.WithValue(ctx, upgradeAskKey{}, true)
+	ctx, cancel := context.WithTimeout(ctx, kindUpgradeCallCap)
+	defer cancel()
+	stopWatch := context.AfterFunc(stop, cancel)
+	defer stopWatch()
+	if u.ask != nil {
+		return u.ask(ctx, r, job)
+	}
+	return r.resolveSourcesFlight(ctx, job.rec, job.lib, job.item, job.partIdx, "", nil, nil)
+}
+
+// release replaces the lossy winner with the answer's list once no playback
+// session holds the part. Order matters: the winner row and the in-memory
+// candidates go first, so storing the new list cannot keep the old winner.
+func (u *kindUpgrader) release(stop context.Context, r *KindResolver, job *upgradeJob, sources []core.PlayableSource) {
+	waitStart := u.clock()
+	for r.partHeld(job.item, job.partIdx) {
+		if u.clock().Sub(waitStart) >= kindUpgradeReleaseGiveUp {
+			r.upgradeLog("kindresolver: lossy winner release gave up, a session still holds the part", "item", job.item.Ref)
+			return
+		}
+		if u.wait(stop, kindUpgradeReleaseEvery) != nil {
+			return
+		}
+	}
+	if stop.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(job.base), kindUpgradeDBTimeout)
+	defer cancel()
+	cands := r.filterAndOrderCandidates(sources, job.item.Title, nil)
+	if len(cands) == 0 || cands[0].Provisional || sameWinner(cands[0], job.winner, job.item.Title) {
+		return
+	}
+	// Another press saved a different winner meanwhile: leave it alone.
+	if cur, found, _, err := r.items.GetPartResolutionForOpen(ctx, job.item.Ref, job.partIdx); err != nil ||
+		(found && !sameWinner(cur, job.winner, job.item.Title)) {
+		return
+	}
+	title := job.item.Title
+	_ = r.items.InvalidatePartResolution(ctx, job.item.Ref, job.partIdx)
+	r.deleteCandidates(job.fk)
+	r.storeCandidates(job.fk, sources)
+	_ = r.items.SavePartCandidates(ctx, job.item.Ref, job.partIdx, sources,
+		func(saved, cand core.PlayableSource) bool {
+			return playableSourceRelease(saved, title).ID == playableSourceRelease(cand, title).ID
+		})
+	if r.log != nil {
+		r.log.Info("kindresolver: lossy winner released for FLAC",
+			"plugin", job.rec.PluginID,
+			"item", job.item.Ref,
+			"lead", logredact.Source(cands[0].ID),
+		)
+	}
+}
+
+// partHeld reports whether a playback session holds the item or its part. An
+// item without a key cannot be checked and counts as held.
+func (r *KindResolver) partHeld(item core.KindItem, partIdx *int) bool {
+	if r.keyHeld == nil {
+		return false
+	}
+	if item.Key == 0 {
+		return true
+	}
+	if r.keyHeld(item.Key) {
+		return true
+	}
+	if partIdx != nil {
+		if pk, ok := core.PluginPartKey(item.Key, *partIdx); ok && r.keyHeld(pk) {
+			return true
+		}
+	}
+	return false
+}
+
+func anyProvisional(sources []core.PlayableSource) bool {
+	for _, s := range sources {
+		if s.Provisional {
+			return true
+		}
+	}
+	return false
+}
+
+// sameWinner reports whether two sources are the same release: equal
+// non-empty ids, or equal release ids.
+func sameWinner(a, b core.PlayableSource, title string) bool {
+	if a.ID != "" && a.ID == b.ID {
+		return true
+	}
+	ra, rb := playableSourceRelease(a, title).ID, playableSourceRelease(b, title).ID
+	return ra != "" && ra == rb
+}

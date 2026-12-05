@@ -18,6 +18,11 @@ import (
 // guest sees.
 type resolveCallCapKey struct{}
 
+// upgradeAskKey marks a background upgrade ask (kindupgrade.go). The flight
+// keys on it, so an ask never joins or is joined by a press, and
+// callPluginResolve sends client.upgrade=true.
+type upgradeAskKey struct{}
+
 // hostRefusedKey carries the ids in the exclude list that the host itself
 // refused earlier (ErrPluginAnswer), as opposed to ones a user failed over.
 // callPluginResolve sends them as client.host_refused.
@@ -51,14 +56,16 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 	// press must not join a flight capped to a few seconds.
 	hostRefused, _ := ctx.Value(hostRefusedKey{}).([]string)
 	callCap, _ := ctx.Value(resolveCallCapKey{}).(time.Duration)
-	if play || len(accept) > 0 || len(exclude) > 0 || len(hostRefused) > 0 || callCap > 0 {
+	upgrade, _ := ctx.Value(upgradeAskKey{}).(bool)
+	if play || len(accept) > 0 || len(exclude) > 0 || len(hostRefused) > 0 || callCap > 0 || upgrade {
 		variant, _ := json.Marshal(struct {
 			Play        bool
 			Accept      []string
 			Exclude     []string
 			HostRefused []string      `json:",omitempty"`
 			Cap         time.Duration `json:",omitempty"`
-		}{play, accept, exclude, hostRefused, callCap})
+			Upgrade     bool          `json:",omitempty"`
+		}{play, accept, exclude, hostRefused, callCap, upgrade})
 		key.variant = string(variant)
 	}
 
@@ -103,7 +110,7 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 		if play {
 			state.playbackCtx = rctx
 		}
-		fl = &resolveFlight{done: make(chan struct{}), cancel: cancel, search: state}
+		fl = &resolveFlight{done: make(chan struct{}), cancel: cancel, search: state, pluginID: rec.PluginID, play: play, upgrade: upgrade}
 		r.flights[key] = fl
 		r.flightWG.Add(1)
 		go func() {
@@ -151,7 +158,7 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 			}
 			// A mixed reply includes a request-bound fallback. Resolve again on
 			// the next play so a completed job can supply its prepared source.
-			if callCap == 0 && len(hostRefused) == 0 && fl.result.pendingFallback == nil && (source == "" || play) && fl.err == nil && len(fl.result.sources) > 0 && rctx.Err() == nil {
+			if callCap == 0 && len(hostRefused) == 0 && !upgrade && fl.result.pendingFallback == nil && (source == "" || play) && fl.err == nil && len(fl.result.sources) > 0 && rctx.Err() == nil {
 				r.storeCandidates(fk, fl.result.sources)
 				if source == "" && len(exclude) == 0 && r.items != nil {
 					_ = r.items.SavePartCandidates(rctx, item.Ref, partIdx, fl.result.sources,
@@ -227,4 +234,27 @@ func (s *resolveSearchState) resolveEndError(err error) error {
 		return err
 	}
 	return s.searchError(core.PreparingFromPending(2000), "timed out")
+}
+
+// playFlightInFlight reports whether a press of the plugin is resolving now:
+// a play resolve flight that has not finished. Upgrade asks do not count.
+// Finished flights kept for a retry stay in the map until they expire, so the
+// done channel decides.
+func (r *KindResolver) playFlightInFlight(pluginID string) bool {
+	if r == nil {
+		return false
+	}
+	r.flightMu.Lock()
+	defer r.flightMu.Unlock()
+	for _, f := range r.flights {
+		if f.pluginID != pluginID || !f.play || f.upgrade {
+			continue
+		}
+		select {
+		case <-f.done:
+		default:
+			return true
+		}
+	}
+	return false
 }

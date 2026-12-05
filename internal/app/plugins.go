@@ -538,6 +538,9 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		Debrid:        deb,
 		Engine:        eng,
 		UsenetServing: usenetServing,
+		KindKeyHeld: func(key core.RatingKey) bool {
+			return a.playback != nil && a.playback.HoldsKey(key)
+		},
 		Authorize: func(ctx context.Context, viewer *core.Viewer, key core.RatingKey) error {
 			_, err := a.pluginPlayableTitle(ctx, kindCatalog, viewer, key)
 			return err

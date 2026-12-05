@@ -75,6 +75,7 @@ type refusedRig struct {
 	answer      func(call int, exclude []string) (int, core.KindResolveResponse)
 	clock       time.Time
 	hostRefused [][]string // client.host_refused of every /resolve call
+	upgrades    []bool     // client.upgrade of every /resolve call
 	res         *resolver.Service
 	failCall    int // a /resolve call that returns a simulated deadline error
 }
@@ -156,6 +157,8 @@ func newRefusedRig(t *testing.T, answer func(call int, exclude []string) (int, c
 			g.excludes = append(g.excludes, exclude)
 			g.deadlines = append(g.deadlines, req.Deadline)
 			g.hostRefused = append(g.hostRefused, list("host_refused"))
+			up, _ := body.Client["upgrade"].(bool)
+			g.upgrades = append(g.upgrades, up)
 			call := len(g.excludes)
 			blocked = call == g.failCall
 			g.mu.Unlock()
@@ -619,5 +622,24 @@ func TestKindResolverUserFailoverRefusalDoesNotReask(t *testing.T) {
 	}
 	if hr := g.hostRefusedOf(1); len(hr) != 0 {
 		t.Fatalf("host_refused = %v, want none on a user failover", hr)
+	}
+}
+
+// An upgrade ask sends client.upgrade, never joins or feeds a press, and does
+// not store candidates or a winner: the next plain press asks the plugin again
+// and sends no upgrade flag.
+func TestKindResolverUpgradeAskWire(t *testing.T) {
+	g := newRefusedRig(t, answerBy(sourcesOf(refusedGoodSource()), sourcesOf(refusedGoodSource())))
+	n, err := g.kr.UpgradeAsk(context.Background(), g.viewer, g.key)
+	if err != nil || n != 1 {
+		t.Fatalf("UpgradeAsk = %d, %v", n, err)
+	}
+	if got, err := g.open(t, context.Background(), nil); err != nil || got == "" {
+		t.Fatalf("open after ask = %q, %v", got, err)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.upgrades) != 2 || !g.upgrades[0] || g.upgrades[1] {
+		t.Fatalf("client.upgrade per call = %v, want [true false] (ask stored nothing a press could reuse)", g.upgrades)
 	}
 }

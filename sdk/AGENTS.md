@@ -776,6 +776,19 @@ only the matching `PlayableSource.id` without failing over to other sources (a
 plugin that ignores `source` still works because Ether selects the matching id
 or returns `409 no_source` if absent). Add `fallback: true` to treat the source as a preference. If it is missing or fails to open, Ether tries the remaining sources for the same part in their usual order.
 
+A `PlayableSource` may carry `provisional: true` (omit it otherwise): the plugin
+expects a better copy of the same item (for example FLAC after an MP3) and the
+source is a stop-gap. Ether serves and saves it as usual, then, for a real play
+only, asks `/resolve` again in the background: up to 4 asks, the first after
+5 s and 25 s apart, each with `client.upgrade: true` and a 9 s call cap, never
+joined with a press, one loop at a time per plugin and per item every 10 min.
+On an upgrade ask do the slow search or verification work you skipped on the
+first answer and answer with the best list; a `pending` answer counts as no
+result. When an answer is led by a source that is not `provisional` (and is not
+the saved winner), Ether replaces the saved winner and cached candidates with
+that list once no playback session holds the part; a stream already playing is
+never switched. A plugin that never sends `provisional` is not affected.
+
 For an adapter download route, pass `{wait: {maxSeconds: 1200}}` to hold the
 media response while the plugin prepares the file. In Go, use
 `Wait: &etherplugin.StreamWaitPolicy{MaxSeconds: 1200}`. Use a positive integer.

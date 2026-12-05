@@ -2062,6 +2062,22 @@ func (m *Manager) Sessions() []*core.PlaySession {
 	return out
 }
 
+// HoldsKey reports whether any live session, playing or paused, holds the
+// RatingKey. A finished play still holds it until the idle expiry.
+func (m *Manager) HoldsKey(key core.RatingKey) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.sessions {
+		if s != nil && !s.closed && s.ident.key == key {
+			return true
+		}
+	}
+	return false
+}
+
 // KeepAlive checks an existing session and renews control activity only for
 // sessions that have already started or been explicitly paused. An open
 // control stream is not media delivery or a new play: it never prevents a
