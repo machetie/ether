@@ -376,6 +376,13 @@ func prioritizeOwnerTracks(cands []candidate) {
 			}
 			return -1
 		}
+		// A copy below the profile's floor never outranks one that meets it.
+		if a.fallback != b.fallback {
+			if a.fallback {
+				return 1
+			}
+			return -1
+		}
 		return cmp.Compare(b.trackPreference, a.trackPreference)
 	})
 }
