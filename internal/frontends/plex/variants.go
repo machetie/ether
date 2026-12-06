@@ -670,7 +670,22 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 	}
 	p.mediaID = mediaID
 	// A restart after a track change keeps the release being watched.
-	ps, err := s.prepareIssuedVersion(p.sourceDecisionContext(ctx), pr, p.key, p.sourceSelectionCaps(), p.variantRelease, p.audioStream, true)
+	caps := p.sourceSelectionCaps()
+	if p.variantRelease == "" {
+		if prev := s.midStreamKeep(pr, p, caps); prev != "" {
+			stripped := caps
+			stripped.PreferredSourceHeight = 0
+			ps, err := s.prepareForRelease(p.sourceDecisionContext(ctx), pr.User, p.key, stripped, prev, true)
+			if err == nil || !versionSourceUnavailable(err) || ctx.Err() != nil {
+				if err != nil {
+					s.endVersionFlow(ctx, s.playIdentityFor(pr, p.key))
+				}
+				return ps, err
+			}
+			s.log.Info("plex mid-stream cap: previous release unavailable, applying the declared height", "key", p.key, "release", prev, "err", err)
+		}
+	}
+	ps, err := s.prepareIssuedVersion(p.sourceDecisionContext(ctx), pr, p.key, caps, p.variantRelease, p.audioStream, true)
 	if err != nil {
 		s.endVersionFlow(ctx, s.playIdentityFor(pr, p.key))
 	}

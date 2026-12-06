@@ -2,11 +2,13 @@ package plex
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,6 +44,9 @@ func (s *issue94Source) Close() error      { return nil }
 type issue94Engine struct{}
 
 func (issue94Engine) Open(_ context.Context, id string, _ []byte) (core.MediaSource, error) {
+	if issue94DeadRelease != "" && id == issue94DeadRelease {
+		return nil, core.ErrNotFound
+	}
 	return &issue94Source{bytes.NewReader(bytes.Repeat([]byte("x"), 65536)), id}, nil
 }
 func (issue94Engine) Prefetch(context.Context, string, []byte, int64, int64) error { return nil }
@@ -208,31 +213,90 @@ func TestIssue94MobileCappedCopy(t *testing.T) {
 	}
 }
 
-// A mobile client that drops to a 720 cap in the middle of a 1080p play (new
-// start, offset > 0, same session) keeps the warm 1080p copy and transcodes it.
-func TestIssue94MobileCapMidStreamKeepsCopy(t *testing.T) {
-	mobile := []string{"X-Plex-Client-Identifier", "phone", "X-Plex-Session-Identifier", "play-id", "Accept", "application/json",
+// issue94DeadRelease makes the fixture engine fail to open that release.
+var issue94DeadRelease string
+
+// issue94MobileHeaders returns Plezy-on-Android request headers for a device.
+func issue94MobileHeaders(client string) []string {
+	return []string{"X-Plex-Client-Identifier", client, "X-Plex-Session-Identifier", "play-id", "Accept", "application/json",
 		"X-Plex-Product", "Plezy", "X-Plex-Platform", "Android", "X-Plex-Device", "SM-S928B", "X-Plex-Device-Name", "S24 Ultra", "X-Plex-Version", "2.26.0"}
-	f, m := issue94Fixture(t, true, "min1080fb")
-	v, _ := url.ParseQuery(issue94Query("trans-id", 2000))
-	v.Del("videoResolution")
-	v.Del("X-Plex-Client-Profile-Extra")
-	uncapped := v.Encode()
-	f.get(t, "/video/:/transcode/universal/decision?"+uncapped, mobile...)
-	if r := f.get(t, "/video/:/transcode/universal/start.m3u8?"+uncapped, mobile...); r.Code != 200 {
-		t.Fatalf("first start %d", r.Code)
+}
+
+// A mobile client that drops to a 720 cap in the middle of a 1080p play (new
+// start at offset > 0) keeps the 1080p copy it was playing, whether or not the
+// old transcode was stopped first; a fresh play, another device, an expired
+// window or a dead previous copy apply the declared height instead.
+func TestIssue94MobileCapMidStreamKeepsCopy(t *testing.T) {
+	const stopRoute = "/video/:/transcode/universal/stop?session=trans-id"
+	const timelineStop = "/:/timeline?ratingKey=1000000000000550&state=stopped&time=600000&duration=8340000"
+	cases := []struct {
+		name     string
+		before   []string // requests sent between the 1080p play and the capped start
+		offset   string
+		client   string
+		wait     time.Duration
+		dead     bool
+		stopFree bool
+		want     string
+	}{
+		{name: "no stop", offset: "600", want: "hd"},
+		{name: "transcode stop first", before: []string{stopRoute}, offset: "600", want: "hd"},
+		{name: "timeline stopped first", before: []string{timelineStop}, offset: "600", want: "hd"},
+		{name: "timeline stopped and transcode stop", before: []string{timelineStop, stopRoute}, offset: "600", want: "hd"},
+		{name: "offset 0 is a fresh play", before: []string{stopRoute}, offset: "0", want: "sd"},
+		{name: "no offset is a fresh play", before: []string{stopRoute}, offset: "", want: "sd"},
+		{name: "another device", before: []string{stopRoute}, offset: "600", client: "phone2", want: "sd"},
+		{name: "after the window", before: []string{stopRoute}, offset: "600", wait: midStreamCapWindow + time.Minute, want: "sd"},
+		{name: "previous release dead", before: []string{stopRoute}, offset: "600", dead: true, want: "sd"},
 	}
-	if ps, ok := m.SessionFor(ownerUser.ID, "phone", fightClub.Key); !ok || ps.Resolution == nil || ps.Resolution.Release.ID != "hd" {
-		t.Fatalf("expected 1080p copy playing first: %+v", ps)
-	}
-	q := issue94Query("trans-id-2", 2000) + "&offset=600"
-	f.get(t, "/video/:/transcode/universal/decision?"+q, mobile...)
-	if r := f.get(t, "/video/:/transcode/universal/start.m3u8?"+q, mobile...); r.Code != 200 {
-		t.Fatalf("capped start %d", r.Code)
-	}
-	ps, ok := m.SessionFor(ownerUser.ID, "phone", fightClub.Key)
-	if !ok || ps.Resolution == nil || ps.Resolution.Release.ID != "hd" {
-		t.Fatalf("mid-stream cap must keep the playing 1080p copy: %+v", ps)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var mu sync.Mutex
+			now := time.Now()
+			clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+			f, m := issue94Fixture(t, true, "min1080fb", func(d *testServerDeps) { setDepsNow(d, clock) })
+			issue94DeadRelease = ""
+			t.Cleanup(func() { issue94DeadRelease = "" })
+			hdr := issue94MobileHeaders("phone")
+			v, _ := url.ParseQuery(issue94Query("trans-id", 2000))
+			v.Del("videoResolution")
+			v.Del("X-Plex-Client-Profile-Extra")
+			uncapped := v.Encode()
+			f.get(t, "/video/:/transcode/universal/decision?"+uncapped, hdr...)
+			if r := f.get(t, "/video/:/transcode/universal/start.m3u8?"+uncapped, hdr...); r.Code != 200 {
+				t.Fatalf("first start %d", r.Code)
+			}
+			if ps, ok := m.SessionFor(ownerUser.ID, "phone", fightClub.Key); !ok || ps.Resolution == nil || ps.Resolution.Release.ID != "hd" {
+				t.Fatalf("expected 1080p copy playing first: %+v", ps)
+			}
+			for _, path := range c.before {
+				f.get(t, path, hdr...)
+			}
+			mu.Lock()
+			now = now.Add(c.wait + 5*time.Second)
+			mu.Unlock()
+			if c.dead {
+				issue94DeadRelease = "hd"
+			}
+			client := cmp.Or(c.client, "phone")
+			q := issue94Query("trans-id-2", 2000)
+			if c.offset != "" {
+				q += "&offset=" + c.offset
+			}
+			hdr = issue94MobileHeaders(client)
+			f.get(t, "/video/:/transcode/universal/decision?"+q, hdr...)
+			if r := f.get(t, "/video/:/transcode/universal/start.m3u8?"+q, hdr...); r.Code != 200 {
+				t.Fatalf("capped start %d", r.Code)
+			}
+			ps, ok := m.SessionFor(ownerUser.ID, client, fightClub.Key)
+			if !ok || ps.Resolution == nil || ps.Resolution.Release.ID != c.want {
+				got := "none"
+				if ok && ps.Resolution != nil {
+					got = ps.Resolution.Release.ID
+				}
+				t.Fatalf("want release %s, got %s", c.want, got)
+			}
+		})
 	}
 }
 

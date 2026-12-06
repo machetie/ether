@@ -1652,15 +1652,20 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request) 
 		endpoint = "start"
 	}
 	sourceCtx, caps := p.sourceDecisionContext(ctx), p.sourceSelectionCaps()
-	// A mobile client that lowers its cap mid-stream keeps the copy already
-	// playing (warm) and only transcodes it down; the declared-height
-	// preference applies to a new play only.
-	if caps.PreferredSourceHeight > 0 && clientcaps.Mobile(caps) && s.liveRelease(pr.User.ID, pr.ClientID, p.key) != "" {
-		caps.PreferredSourceHeight = 0
+	// A mobile client that lowers its cap mid-stream (offset > 0) keeps the
+	// copy it was playing (warm, live or just stopped) and only transcodes it
+	// down; the declared-height preference applies to a new play only. If
+	// that copy can no longer open, the preference applies again.
+	fullCaps := caps
+	if release == "" {
+		if prev := s.midStreamKeep(pr, &p, caps); prev != "" {
+			release, exact = prev, true
+			caps.PreferredSourceHeight = 0
+		}
 	}
 	source, err := pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, release, exact)
 	if exact && ctx.Err() == nil && versionSourceUnavailable(err) {
-		source, err = pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, "", false)
+		source, err = pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, fullCaps, "", false)
 	}
 	if err != nil {
 		s.log.Debug("Plex source wait failed", "key", p.key, "session", p.sessionID, "endpoint", endpoint, "duration", time.Since(start), "err", err)
