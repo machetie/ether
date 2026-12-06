@@ -1018,6 +1018,11 @@ func (p *playRequest) sourceSelectionCaps() frontend.ClientCaps {
 	// Mobile quality presets shape delivery from the preferred source within
 	// its device ceiling. Keep owner bitrate policy and copy-only playback.
 	if clientcaps.Mobile(caps) {
+		// Only an explicitly declared height cap prefers a copy at that height;
+		// a bitrate default alone never does.
+		if p.opts.MaxHeight >= 720 && !p.opts.DirectPlay && !p.opts.DirectStream && p.caps.ExplicitMaxHeight {
+			caps.PreferredSourceHeight = p.opts.MaxHeight
+		}
 		if caps.NoVideoTranscode && p.caps.MaxHeight > 0 && (caps.MaxHeight == 0 || p.caps.MaxHeight < caps.MaxHeight) {
 			caps.MaxHeight = p.caps.MaxHeight
 		}
@@ -1647,6 +1652,12 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request) 
 		endpoint = "start"
 	}
 	sourceCtx, caps := p.sourceDecisionContext(ctx), p.sourceSelectionCaps()
+	// A mobile client that lowers its cap mid-stream keeps the copy already
+	// playing (warm) and only transcodes it down; the declared-height
+	// preference applies to a new play only.
+	if caps.PreferredSourceHeight > 0 && clientcaps.Mobile(caps) && s.liveRelease(pr.User.ID, pr.ClientID, p.key) != "" {
+		caps.PreferredSourceHeight = 0
+	}
 	source, err := pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, release, exact)
 	if exact && ctx.Err() == nil && versionSourceUnavailable(err) {
 		source, err = pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, "", false)

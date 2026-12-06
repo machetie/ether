@@ -58,10 +58,10 @@ func issue94Fixture(t *testing.T, with720 bool, profile string, opts ...func(*te
 	if profile != "default" {
 		cfg.Quality.Default = "test"
 		min := 0
-		if profile == "min1080" {
+		if profile == "min1080" || profile == "min1080fb" {
 			min = 1080
 		}
-		cfg.Quality.Profiles = []core.QualityProfile{{Name: "test", MinHeight: min, MaxHeight: 1080}}
+		cfg.Quality.Profiles = []core.QualityProfile{{Name: "test", MinHeight: min, MaxHeight: 1080, FallbackBelowMin: profile == "min1080fb"}}
 		cfg.Quality.Rules = nil
 		cfg.Quality.DefaultAway = ""
 	}
@@ -164,6 +164,75 @@ func TestIssue94PlezySequence(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A mobile client (Plezy on Android) that explicitly declares a height cap gets
+// a source copy at that height when one exists; the cap alone never forces it.
+func TestIssue94MobileCappedCopy(t *testing.T) {
+	mobile := []string{"X-Plex-Client-Identifier", "phone", "X-Plex-Session-Identifier", "play-id", "Accept", "application/json",
+		"X-Plex-Product", "Plezy", "X-Plex-Platform", "Android", "X-Plex-Device", "SM-S928B", "X-Plex-Device-Name", "S24 Ultra", "X-Plex-Version", "2.26.0"}
+	cases := []struct {
+		name    string
+		profile string
+		alt     bool
+		capped  bool
+		want    string
+	}{
+		{"cap720 with 720 copy, fallback profile", "min1080fb", true, true, "sd"},
+		{"cap720 without 720 copy", "min1080fb", false, true, "hd"},
+		{"cap720 with 720 copy, min1080 profile", "min1080", true, true, "sd"},
+		{"no explicit cap", "min1080fb", true, false, "hd"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, m := issue94Fixture(t, c.alt, c.profile)
+			q := issue94Query("trans-id", 2000)
+			if !c.capped {
+				v, _ := url.ParseQuery(q)
+				v.Del("videoResolution")
+				v.Del("X-Plex-Client-Profile-Extra")
+				q = v.Encode()
+			}
+			f.get(t, "/video/:/transcode/universal/decision?"+q, mobile...)
+			start := f.get(t, "/video/:/transcode/universal/start.m3u8?"+q, mobile...)
+			ps, ok := m.SessionFor(ownerUser.ID, "phone", fightClub.Key)
+			release := "none"
+			if ok && ps.Resolution != nil {
+				release = ps.Resolution.Release.ID
+			}
+			if start.Code != 200 || release != c.want {
+				t.Fatalf("want release %s: start=%d release=%s", c.want, start.Code, release)
+			}
+		})
+	}
+}
+
+// A mobile client that drops to a 720 cap in the middle of a 1080p play (new
+// start, offset > 0, same session) keeps the warm 1080p copy and transcodes it.
+func TestIssue94MobileCapMidStreamKeepsCopy(t *testing.T) {
+	mobile := []string{"X-Plex-Client-Identifier", "phone", "X-Plex-Session-Identifier", "play-id", "Accept", "application/json",
+		"X-Plex-Product", "Plezy", "X-Plex-Platform", "Android", "X-Plex-Device", "SM-S928B", "X-Plex-Device-Name", "S24 Ultra", "X-Plex-Version", "2.26.0"}
+	f, m := issue94Fixture(t, true, "min1080fb")
+	v, _ := url.ParseQuery(issue94Query("trans-id", 2000))
+	v.Del("videoResolution")
+	v.Del("X-Plex-Client-Profile-Extra")
+	uncapped := v.Encode()
+	f.get(t, "/video/:/transcode/universal/decision?"+uncapped, mobile...)
+	if r := f.get(t, "/video/:/transcode/universal/start.m3u8?"+uncapped, mobile...); r.Code != 200 {
+		t.Fatalf("first start %d", r.Code)
+	}
+	if ps, ok := m.SessionFor(ownerUser.ID, "phone", fightClub.Key); !ok || ps.Resolution == nil || ps.Resolution.Release.ID != "hd" {
+		t.Fatalf("expected 1080p copy playing first: %+v", ps)
+	}
+	q := issue94Query("trans-id-2", 2000) + "&offset=600"
+	f.get(t, "/video/:/transcode/universal/decision?"+q, mobile...)
+	if r := f.get(t, "/video/:/transcode/universal/start.m3u8?"+q, mobile...); r.Code != 200 {
+		t.Fatalf("capped start %d", r.Code)
+	}
+	ps, ok := m.SessionFor(ownerUser.ID, "phone", fightClub.Key)
+	if !ok || ps.Resolution == nil || ps.Resolution.Release.ID != "hd" {
+		t.Fatalf("mid-stream cap must keep the playing 1080p copy: %+v", ps)
 	}
 }
 
