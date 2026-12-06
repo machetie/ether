@@ -1704,6 +1704,19 @@ cached separately: a later `release_files` call without `skipProbe` runs the
 full listing rather than reading it. Torrent and plugin-release candidates
 ignore `skipProbe`.
 
+A hosted plugin cannot run two host calls at once, so a Usenet `release_files`
+call can carry `detach: true` to start the listing without waiting for it. Ether
+starts the listing (or joins one already running for the same release) and
+answers at once with `{candidates: [], started: true}`. A later `release_files`
+call for the same release, with or without `detach`, joins the running listing
+or reads the 15 minute listing cache, so a plugin can start a few listings and
+then collect them. When the listing is already cached the detached call answers
+with the files and no `started`. A plugin may start at most 3 new detached
+listings at a time; the next call fails with a rate-limit error until one
+finishes. An Ether that does not know `detach` ignores it and waits for the
+files, so check for `started` in the answer. Torrent and plugin-release
+candidates ignore `detach` and answer as before.
+
 A candidate with `pluginRelease: {plugin, id}` came from a source plugin's
 category search (below). It has no `infoHash` or `nzbUrl`: hand the candidate
 back to `release_files` (Ether asks the plugin for its files) and return it in
@@ -4157,6 +4170,7 @@ type KindMatchResponse struct {
 | `fileCount` | `int` | may be omitted (see validation for conditions) | FileCount optionally hints how many files a torrent contains when Ether has not seen its file list yet (e.g. a magnet for a large collection), so zip-only debrid caches are checked via cached-only add. |
 | `skipProbe` | `bool` | may be omitted (see validation for conditions) | SkipProbe (release_files, Usenet releases only) skips the PAR2/yEnc content probe when every file name in the NZB is readable. A file whose size is already known keeps it; any other file gets a size estimated from the NZB and marked SizeApproximate. If any name is obfuscated the probe still runs. The answer's ProbeSkipped says which happened. Older hosts ignore the field and probe as usual. |
 | `archiveFile` | `string` | may be omitted (see validation for conditions) | ArchiveFile asks release_files to list members of this exact outer file in a cached release. Large archives are read within the plugin's data grants. The default returns the provider's file list unchanged. |
+| `detach` | `bool` | may be omitted (see validation for conditions) | Detach (release_files, Usenet releases only) starts the listing, or joins one already running, and answers at once with Started set instead of waiting for the files. A later release_files call for the same release joins the listing or reads the cache. Hosts that do not know the field ignore it and answer with the full listing. |
 | `stream` | `bool` | may be omitted (see validation for conditions) | Stream, when true on indexer_search, starts the indexer fan-out and returns immediately with a searchId handle to poll via indexer_search_results or stop via indexer_search_cancel. |
 | `searchId` | `string` | may be omitted (see validation for conditions) | SearchID identifies a streaming search started by indexer_search with stream:true; required on indexer_search_results and indexer_search_cancel. |
 | `waitMs` | `int` | may be omitted (see validation for conditions) | WaitMS sets how long indexer_search_results waits (in milliseconds, capped at 10000 ms) for at least one new arrival or search completion before returning. Zero returns immediately with arrivals buffered so far. |
@@ -4165,7 +4179,7 @@ type KindMatchResponse struct {
 | `minResults` | `int` | may be omitted (see validation for conditions) | MinResults sets a minimum deduplicated candidate count for early return on indexer_search. Once at least MinResults unique results have arrived, Ether returns early while remaining indexers keep filling Ether's search cache. Combined with FirstResults, returns as soon as either MinResults is reached or the settle window elapses. |
 | `skipIndexers` | `[]string` | may be omitted (see validation for conditions) | SkipIndexers excludes matching enabled indexers from an indexer_search fan-out by indexerId or indexer name (case-insensitive, trimmed). |
 | `onlyIndexers` | `[]string` | may be omitted (see validation for conditions) | OnlyIndexers, when non-empty, restricts an indexer_search fan-out to matching enabled indexers by indexerId or indexer name (case-insensitive, trimmed). Entries also matching SkipIndexers are excluded. |
-| `timeoutMs` | `int` | may be omitted (see validation for conditions) | TimeoutMS sets a per-call wait limit in milliseconds for indexer_search, capped by Ether's 30 s indexer-search ceiling and any shorter route deadline. When TimeoutMS is shorter than the ceiling and expires while slow indexers keep filling the search cache, those indexers are reported as pending (and listed in top-level pending); indexers that hit the 30 s ceiling are reported as timed_out. Omit or 0 keeps the 30 s default. |
+| `timeoutMs` | `int` | may be omitted (see validation for conditions) | TimeoutMS sets a per-call wait limit in milliseconds for indexer_search, capped by Ether's 30 s indexer-search ceiling and any shorter route deadline. When TimeoutMS is shorter than the ceiling and expires while slow indexers keep filling the search cache, those indexers are reported as pending (and listed in top-level pending); indexers that hit the 30 s ceiling are reported as timed_out. Omit or 0 keeps the 30 s default. On a Usenet release_files call without Detach, TimeoutMS caps how long the call waits for the listing (and never past the route deadline minus 1.5 s, at least 250 ms). When it expires, the answer is Started with no candidates and the listing keeps running, so a later call with the same flags joins it. Hosts that do not know this ignore it and wait. usenet_check treats TimeoutMS the same way: on expiry the answer is Started with no candidates and the check keeps running. |
 
 
 ## Source: internal/core/kinditem.go#SourceQuery
@@ -4222,6 +4236,13 @@ type SourceQuery struct {
 	// in a cached release. Large archives are read within the plugin's data
 	// grants. The default returns the provider's file list unchanged.
 	ArchiveFile string `json:"archiveFile,omitempty"`
+
+	// Detach (release_files, Usenet releases only) starts the listing, or
+	// joins one already running, and answers at once with Started set instead
+	// of waiting for the files. A later release_files call for the same release
+	// joins the listing or reads the cache. Hosts that do not know the field
+	// ignore it and answer with the full listing.
+	Detach bool `json:"detach,omitempty"`
 	// Stream, when true on indexer_search, starts the indexer fan-out and
 	// returns immediately with a searchId handle to poll via
 	// indexer_search_results or stop via indexer_search_cancel.
@@ -4263,6 +4284,13 @@ type SourceQuery struct {
 	// slow indexers keep filling the search cache, those indexers are reported
 	// as pending (and listed in top-level pending); indexers that hit the 30 s
 	// ceiling are reported as timed_out. Omit or 0 keeps the 30 s default.
+	// On a Usenet release_files call without Detach, TimeoutMS caps how long
+	// the call waits for the listing (and never past the route deadline minus
+	// 1.5 s, at least 250 ms). When it expires, the answer is Started with no
+	// candidates and the listing keeps running, so a later call with the same
+	// flags joins it. Hosts that do not know this ignore it and wait.
+	// usenet_check treats TimeoutMS the same way: on expiry the answer is
+	// Started with no candidates and the check keeps running.
 	TimeoutMS int `json:"timeoutMs,omitempty"`
 }
 ``````
@@ -4418,6 +4446,7 @@ func (s IndexerSearchStatus) MarshalJSON() ([]byte, error) {
 | `pending` | `[]IndexerRef` | may be omitted (see validation for conditions) |  |
 | `searchId` | `string` | may be omitted (see validation for conditions) |  |
 | `done` | `*bool` | may be omitted (see validation for conditions) |  |
+| `started` | `bool` | may be omitted (see validation for conditions) | Started reports that a release_files listing is running and no files are returned yet: a detached start, or an attached call whose TimeoutMS expired first. |
 | `probeSkipped` | `bool` | may be omitted (see validation for conditions) | ProbeSkipped reports that a release_files listing ran without the content probe (SkipProbe was honoured). Absent means the probe ran or the host does not support SkipProbe. |
 
 
@@ -4437,6 +4466,10 @@ type SourceResolveResult struct {
 	Pending    []IndexerRef          `json:"pending,omitempty"`
 	SearchID   string                `json:"searchId,omitempty"`
 	Done       *bool                 `json:"done,omitempty"`
+	// Started reports that a release_files listing is running and no files are
+	// returned yet: a detached start, or an attached call whose TimeoutMS
+	// expired first.
+	Started bool `json:"started,omitempty"`
 	// ProbeSkipped reports that a release_files listing ran without the
 	// content probe (SkipProbe was honoured). Absent means the probe ran or
 	// the host does not support SkipProbe.
@@ -4469,12 +4502,14 @@ func (r SourceResolveResult) MarshalJSON() ([]byte, error) {
 		SearchID     string                 `json:"searchId,omitempty"`
 		Done         *bool                  `json:"done,omitempty"`
 		ProbeSkipped bool                   `json:"probeSkipped,omitempty"`
+		Started      bool                   `json:"started,omitempty"`
 	}{
 		Candidates:   cands,
 		CachedOnly:   r.CachedOnly,
 		SearchID:     r.SearchID,
 		Done:         r.Done,
 		ProbeSkipped: r.ProbeSkipped,
+		Started:      r.Started,
 	}
 	if r.Indexers != nil {
 		s := r.Indexers
@@ -4874,6 +4909,7 @@ func libraryKeySlug(s string) string {
 | `size` | `int64` | may be omitted (see validation for conditions) |  |
 | `sizeApproximate` | `bool` | may be omitted (see validation for conditions) | SizeApproximate marks Size as an approximate hint (for example from a Usenet release_files estimate) rather than an exact byte count: kindstream applies a tolerance band instead of failing on exact byte inequality, while exact sizes (false/omitted) remain strict. |
 | `durationSec` | `float64` | may be omitted (see validation for conditions) |  |
+| `provisional` | `bool` | may be omitted (see validation for conditions) | Provisional marks a source the plugin expects to replace with a better one (for example a lossy copy while a lossless search continues). It is per source and is saved with the winner. A provisional saved winner does not outlive its row's expiry through the vault-reuse rule, and is dropped when a new candidate list leads with a non-provisional source other than the saved one. Omitted or false keeps the ordinary rules. |
 | `durationToleranceSec` | `float64` | may be omitted (see validation for conditions) | DurationToleranceSec opts into open-time container duration verification: when both DurationSec and DurationToleranceSec are positive, Ether reads the container duration (reusing the durable release_probes cache when available) and refuses the source as wrong content (core.ErrWrongContent / kindstream.ErrPluginAnswer) when the observed duration differs from DurationSec by more than DurationToleranceSec seconds, so the next candidate is tried. Omitted or zero leaves DurationSec as estimated metadata only. |
 | `url` | `string` | may be omitted (see validation for conditions) |  |
 | `headers` | `map[string]string` | may be omitted (see validation for conditions) |  |
@@ -4916,6 +4952,13 @@ type PlayableSource struct {
 	// inequality, while exact sizes (false/omitted) remain strict.
 	SizeApproximate bool    `json:"sizeApproximate,omitempty"`
 	DurationSec     float64 `json:"durationSec,omitempty"`
+	// Provisional marks a source the plugin expects to replace with a better
+	// one (for example a lossy copy while a lossless search continues). It is
+	// per source and is saved with the winner. A provisional saved winner does
+	// not outlive its row's expiry through the vault-reuse rule, and is dropped
+	// when a new candidate list leads with a non-provisional source other than
+	// the saved one. Omitted or false keeps the ordinary rules.
+	Provisional bool `json:"provisional,omitempty"`
 	// DurationToleranceSec opts into open-time container duration verification:
 	// when both DurationSec and DurationToleranceSec are positive, Ether reads
 	// the container duration (reusing the durable release_probes cache when
@@ -21534,6 +21577,14 @@ func WithBackgroundCall(ctx context.Context) context.Context {
 }
 ``````
 
+## Source: internal/plugins/host_kinds.go#WithNoBusyWait
+
+``````
+// WithNoBusyWait lets a background job a viewer's action started run while
+// playback is active instead of waiting for it to end.
+func WithNoBusyWait(ctx context.Context) context.Context { return wasm.WithNoBusyWait(ctx) }
+``````
+
 ## Source: internal/plugins/host_kinds.go#isBackgroundCall
 
 ``````
@@ -31926,6 +31977,18 @@ func (m *Manager) CallSingleSlice(ctx context.Context, pluginID string, req Requ
 }
 ``````
 
+## Source: internal/plugins/pending.go#isSourceCallerBoundRoute
+
+``````
+// isSourceCallerBoundRoute reports the stream_source routes a viewer waits on
+// (search, file listing, open). Like kind resolvers they advertise the caller's
+// remaining time to the guest instead of a full slice.
+func isSourceCallerBoundRoute(path string) bool {
+	p, _, _ := strings.Cut(path, "?")
+	return wasm.IsSourceSearchPath(p) || strings.HasPrefix(p, "/ether/open/")
+}
+``````
+
 ## Source: internal/plugins/pending.go#isPendingResolverRoute
 
 ``````
@@ -37404,11 +37467,38 @@ func EffectiveDeadline(path string, granted time.Duration, stremio bool) time.Du
 }
 ``````
 
+## Source: internal/plugins/wasm/background.go#noBusyWaitKey.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+
+
+## Source: internal/plugins/wasm/background.go#noBusyWaitKey
+
+``````
+type noBusyWaitKey struct{}
+``````
+
+## Source: internal/plugins/wasm/background.go#WithNoBusyWait
+
+``````
+// WithNoBusyWait marks a background-pool call that a viewer's own action
+// triggered (the prepare-on-album-open job). It still takes a job lane, but
+// does not pause while playback or host load is high: that wait only ends when
+// playback does, so the call would sit until its deadline and do nothing.
+func WithNoBusyWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noBusyWaitKey{}, true)
+}
+``````
+
 ## Source: internal/plugins/wasm/background.go#WaitBackground
 
 ``````
 // WaitBackground yields before starting work and at each host-service boundary.
 func WaitBackground(ctx context.Context, busy func() bool) error {
+	if nb, _ := ctx.Value(noBusyWaitKey{}).(bool); nb {
+		return ctx.Err()
+	}
 	for busy != nil && busy() {
 		timer := time.NewTimer(time.Second)
 		select {
@@ -45498,6 +45588,19 @@ ticket grant, Ether passes `KindResolveRequest.source` to `/resolve` and opens
 only the matching `PlayableSource.id` without failing over to other sources (a
 plugin that ignores `source` still works because Ether selects the matching id
 or returns `409 no_source` if absent). Add `fallback: true` to treat the source as a preference. If it is missing or fails to open, Ether tries the remaining sources for the same part in their usual order.
+
+A `PlayableSource` may carry `provisional: true` (omit it otherwise): the plugin
+expects a better copy of the same item (for example FLAC after an MP3) and the
+source is a stop-gap. Ether serves and saves it as usual, then, for a real play
+only, asks `/resolve` again in the background: up to 4 asks, the first after
+5 s and 25 s apart, each with `client.upgrade: true` and a 9 s call cap, never
+joined with a press, one loop at a time per plugin and per item every 10 min.
+On an upgrade ask do the slow search or verification work you skipped on the
+first answer and answer with the best list; a `pending` answer counts as no
+result. When an answer is led by a source that is not `provisional` (and is not
+the saved winner), Ether replaces the saved winner and cached candidates with
+that list once no playback session holds the part; a stream already playing is
+never switched. A plugin that never sends `provisional` is not affected.
 
 For an adapter download route, pass `{wait: {maxSeconds: 1200}}` to hold the
 media response while the plugin prepares the file. In Go, use
@@ -62426,6 +62529,7 @@ type KindChangesRequest struct {
 | `fileCount` | `int` | may be omitted (see validation for conditions) | FileCount optionally hints how many files a torrent contains when passing a magnet or infoHash without a file list (e.g. large collection torrents held as zip-only caches on TorBox). |
 | `skipProbe` | `bool` | may be omitted (see validation for conditions) | SkipProbe (release_files, Usenet releases only) skips the PAR2/yEnc content probe when every file name in the NZB is readable. A file whose size is already known keeps it; any other file gets a size estimated from the NZB and marked SizeApproximate. If any name is obfuscated the probe still runs. The answer's ProbeSkipped says which happened. Older hosts ignore the field and probe as usual. |
 | `archiveFile` | `string` | may be omitted (see validation for conditions) | ArchiveFile lists members of this exact outer file in a cached release. |
+| `detach` | `bool` | may be omitted (see validation for conditions) | Detach (release_files, Usenet releases only) starts the listing, or joins one already running, and answers at once with Started set instead of waiting for the files. A later release_files call for the same release joins the listing or reads the cache. Older hosts ignore the field and answer with the full listing. |
 
 
 ## Source: sdk/go/kinds.go#SourceQuery
@@ -62510,6 +62614,13 @@ type SourceQuery struct {
 	SkipProbe bool `json:"skipProbe,omitempty"`
 	// ArchiveFile lists members of this exact outer file in a cached release.
 	ArchiveFile string `json:"archiveFile,omitempty"`
+
+	// Detach (release_files, Usenet releases only) starts the listing, or joins
+	// one already running, and answers at once with Started set instead of
+	// waiting for the files. A later release_files call for the same release
+	// joins the listing or reads the cache. Older hosts ignore the field and
+	// answer with the full listing.
+	Detach bool `json:"detach,omitempty"`
 }
 ``````
 
@@ -62648,6 +62759,7 @@ func (s IndexerSearchStatus) MarshalJSON() ([]byte, error) {
 | `searchId` | `string` | may be omitted (see validation for conditions) |  |
 | `done` | `*bool` | may be omitted (see validation for conditions) |  |
 | `probeSkipped` | `bool` | may be omitted (see validation for conditions) | ProbeSkipped reports that a release_files listing ran without the content probe (SkipProbe was honoured). Absent means the probe ran or the host does not support SkipProbe. |
+| `started` | `bool` | may be omitted (see validation for conditions) | Started reports that a detached release_files listing is running and no files are returned yet. |
 
 
 ## Source: sdk/go/kinds.go#SourceResolveResult
@@ -62668,6 +62780,9 @@ type SourceResolveResult struct {
 	// content probe (SkipProbe was honoured). Absent means the probe ran or
 	// the host does not support SkipProbe.
 	ProbeSkipped bool `json:"probeSkipped,omitempty"`
+	// Started reports that a detached release_files listing is running and no
+	// files are returned yet.
+	Started bool `json:"started,omitempty"`
 }
 ``````
 
@@ -62694,12 +62809,14 @@ func (r SourceResolveResult) MarshalJSON() ([]byte, error) {
 		SearchID     string                 `json:"searchId,omitempty"`
 		Done         *bool                  `json:"done,omitempty"`
 		ProbeSkipped bool                   `json:"probeSkipped,omitempty"`
+		Started      bool                   `json:"started,omitempty"`
 	}{
 		Candidates:   cands,
 		CachedOnly:   r.CachedOnly,
 		SearchID:     r.SearchID,
 		Done:         r.Done,
 		ProbeSkipped: r.ProbeSkipped,
+		Started:      r.Started,
 	}
 	if r.Indexers != nil {
 		s := r.Indexers
@@ -84800,6 +84917,9 @@ export interface SourceQuery {
   skipProbe?: boolean;
   /** release_files for cached debrid releases: inspect members of this exact outer file. */
   archiveFile?: string;
+
+  /** release_files for a Usenet release: start (or join) the listing and answer at once with `started: true` instead of waiting. A later release_files call for the same release joins the listing or reads the cache. Hosts without this field ignore it and answer with the full listing. */
+  detach?: boolean;
 }
 
 export type IndexerSearchState = "answered" | "pending" | "timed_out" | "skipped" | "error";
@@ -84852,6 +84972,8 @@ export interface SourceResolveResult {
   done?: boolean;
   /** True when a skipProbe:true release_files listing ran without the content probe. Absent means the probe ran or the host does not support skipProbe. */
   probeSkipped?: boolean;
+  /** True when a detach:true release_files listing is running and no files are returned yet. */
+  started?: boolean;
 }
 
 /** One non-directory file inside an archive (RAR, 7z, ZIP) from a release_files query. */
