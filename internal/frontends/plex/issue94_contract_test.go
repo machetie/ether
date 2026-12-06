@@ -5,7 +5,10 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -45,6 +49,9 @@ type issue94Engine struct{}
 
 func (issue94Engine) Open(_ context.Context, id string, _ []byte) (core.MediaSource, error) {
 	if issue94DeadRelease != "" && id == issue94DeadRelease {
+		if issue94DeadErr != nil {
+			return nil, issue94DeadErr
+		}
 		return nil, core.ErrNotFound
 	}
 	return &issue94Source{bytes.NewReader(bytes.Repeat([]byte("x"), 65536)), id}, nil
@@ -216,6 +223,9 @@ func TestIssue94MobileCappedCopy(t *testing.T) {
 // issue94DeadRelease makes the fixture engine fail to open that release.
 var issue94DeadRelease string
 
+// issue94DeadErr is the error that release's open fails with (default not found).
+var issue94DeadErr error
+
 // issue94MobileHeaders returns Plezy-on-Android request headers for a device.
 func issue94MobileHeaders(client string) []string {
 	return []string{"X-Plex-Client-Identifier", client, "X-Plex-Session-Identifier", "play-id", "Accept", "application/json",
@@ -230,14 +240,15 @@ func TestIssue94MobileCapMidStreamKeepsCopy(t *testing.T) {
 	const stopRoute = "/video/:/transcode/universal/stop?session=trans-id"
 	const timelineStop = "/:/timeline?ratingKey=1000000000000550&state=stopped&time=600000&duration=8340000"
 	cases := []struct {
-		name     string
-		before   []string // requests sent between the 1080p play and the capped start
-		offset   string
-		client   string
-		wait     time.Duration
-		dead     bool
-		stopFree bool
-		want     string
+		name    string
+		before  []string // requests sent between the 1080p play and the capped start
+		offset  string
+		client  string
+		wait    time.Duration
+		dead    bool
+		deadErr error
+		cancel  bool
+		want    string
 	}{
 		{name: "no stop", offset: "600", want: "hd"},
 		{name: "transcode stop first", before: []string{stopRoute}, offset: "600", want: "hd"},
@@ -248,6 +259,10 @@ func TestIssue94MobileCapMidStreamKeepsCopy(t *testing.T) {
 		{name: "another device", before: []string{stopRoute}, offset: "600", client: "phone2", want: "sd"},
 		{name: "after the window", before: []string{stopRoute}, offset: "600", wait: midStreamCapWindow + time.Minute, want: "sd"},
 		{name: "previous release dead", before: []string{stopRoute}, offset: "600", dead: true, want: "sd"},
+		{name: "reopen times out", before: []string{stopRoute}, offset: "600", dead: true, deadErr: fmt.Errorf("open: %w", context.DeadlineExceeded), want: "sd"},
+		{name: "reopen refused by the plugin", before: []string{stopRoute}, offset: "600", dead: true, deadErr: fmt.Errorf("open: %w", kindstream.ErrPluginAnswer), want: "sd"},
+		{name: "reopen stalls", before: []string{stopRoute}, offset: "600", dead: true, deadErr: errors.New("source stalled"), want: "sd"},
+		{name: "caller context cancelled", before: []string{stopRoute}, offset: "600", dead: true, deadErr: context.Canceled, cancel: true, want: "hd"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -256,7 +271,7 @@ func TestIssue94MobileCapMidStreamKeepsCopy(t *testing.T) {
 			clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
 			f, m := issue94Fixture(t, true, "min1080fb", func(d *testServerDeps) { setDepsNow(d, clock) })
 			issue94DeadRelease = ""
-			t.Cleanup(func() { issue94DeadRelease = "" })
+			t.Cleanup(func() { issue94DeadRelease, issue94DeadErr = "", nil })
 			hdr := issue94MobileHeaders("phone")
 			v, _ := url.ParseQuery(issue94Query("trans-id", 2000))
 			v.Del("videoResolution")
@@ -276,7 +291,7 @@ func TestIssue94MobileCapMidStreamKeepsCopy(t *testing.T) {
 			now = now.Add(c.wait + 5*time.Second)
 			mu.Unlock()
 			if c.dead {
-				issue94DeadRelease = "hd"
+				issue94DeadRelease, issue94DeadErr = "hd", c.deadErr
 			}
 			client := cmp.Or(c.client, "phone")
 			q := issue94Query("trans-id-2", 2000)
@@ -284,6 +299,22 @@ func TestIssue94MobileCapMidStreamKeepsCopy(t *testing.T) {
 				q += "&offset=" + c.offset
 			}
 			hdr = issue94MobileHeaders(client)
+			if c.cancel {
+				// The caller gives up: the play must not switch to another copy.
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				req := httptest.NewRequest(http.MethodGet, "/video/:/transcode/universal/decision?"+q, nil).WithContext(ctx)
+				req.RemoteAddr = "192.168.1.50:51000"
+				req.Header.Set("X-Plex-Token", ownerToken)
+				for i := 0; i+1 < len(hdr); i += 2 {
+					req.Header.Set(hdr[i], hdr[i+1])
+				}
+				f.srv.ServeHTTP(httptest.NewRecorder(), req)
+				if ps, ok := m.SessionFor(ownerUser.ID, client, fightClub.Key); ok && ps.Resolution != nil && ps.Resolution.Release.ID == "sd" {
+					t.Fatal("a cancelled caller must not fall back to the 720p copy")
+				}
+				return
+			}
 			f.get(t, "/video/:/transcode/universal/decision?"+q, hdr...)
 			if r := f.get(t, "/video/:/transcode/universal/start.m3u8?"+q, hdr...); r.Code != 200 {
 				t.Fatalf("capped start %d", r.Code)

@@ -1657,14 +1657,20 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request) 
 	// down; the declared-height preference applies to a new play only. If
 	// that copy can no longer open, the preference applies again.
 	fullCaps := caps
+	mid := false
 	if release == "" {
 		if prev := s.midStreamKeep(pr, &p, caps); prev != "" {
-			release, exact = prev, true
+			release, exact, mid = prev, true, true
 			caps.PreferredSourceHeight = 0
 		}
 	}
 	source, err := pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, release, exact)
-	if exact && ctx.Err() == nil && versionSourceUnavailable(err) {
+	// The mid-stream reopen of the previous copy falls back on any error but
+	// the caller's own cancellation or deadline.
+	if exact && ctx.Err() == nil && err != nil && (mid || versionSourceUnavailable(err)) {
+		if mid {
+			s.log.Info("plex mid-stream cap: previous release failed, applying the declared height", "key", p.key, "release", release, "err", err)
+		}
 		source, err = pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, fullCaps, "", false)
 	}
 	if err != nil {

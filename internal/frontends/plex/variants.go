@@ -676,13 +676,13 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 			stripped := caps
 			stripped.PreferredSourceHeight = 0
 			ps, err := s.prepareForRelease(p.sourceDecisionContext(ctx), pr.User, p.key, stripped, prev, true)
-			if err == nil || !versionSourceUnavailable(err) || ctx.Err() != nil {
+			if err == nil || ctx.Err() != nil {
 				if err != nil {
 					s.endVersionFlow(ctx, s.playIdentityFor(pr, p.key))
 				}
 				return ps, err
 			}
-			s.log.Info("plex mid-stream cap: previous release unavailable, applying the declared height", "key", p.key, "release", prev, "err", err)
+			s.log.Info("plex mid-stream cap: previous release failed, applying the declared height", "key", p.key, "release", prev, "err", err)
 		}
 	}
 	ps, err := s.prepareIssuedVersion(p.sourceDecisionContext(ctx), pr, p.key, caps, p.variantRelease, p.audioStream, true)
