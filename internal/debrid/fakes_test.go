@@ -59,6 +59,11 @@ type mediaServer struct {
 	stallEvery atomic.Int64
 	// inflight counts handlers currently running, for leak assertions.
 	inflight atomic.Int32
+	// holdN ranged responses (counted down) send valid 206 headers, flush,
+	// wait holdFor, then send the bytes: a cold CDN region whose first
+	// body byte is late. shortN responses send 35 bytes and end early.
+	holdN, shortN atomic.Int32
+	holdFor       atomic.Int64
 }
 
 // mediaDrip shapes one paced 206 body for a drip key: chunk bytes out,
@@ -177,6 +182,28 @@ func (m *mediaServer) serve(w http.ResponseWriter, r *http.Request) {
 			fl.Flush()
 		}
 		<-r.Context().Done()
+		return
+	}
+	if hold, short := takeOne(&m.holdN), takeOne(&m.shortN); (hold || short) && r.Header.Get("Range") != "" {
+		var a, b int64
+		fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &a, &b)
+		b = min(b, int64(len(m.data))-1)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", a, b, len(m.data)))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", b-a+1))
+		w.WriteHeader(http.StatusPartialContent)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		if short {
+			w.Write(m.data[a : a+35])
+			return // ends 35 bytes into a longer promised range
+		}
+		select {
+		case <-time.After(time.Duration(m.holdFor.Load())):
+		case <-r.Context().Done():
+			return
+		}
+		w.Write(m.data[a : b+1])
 		return
 	}
 	if size > 0 {
@@ -563,4 +590,17 @@ func (h *harness) cacheEverywhere(hash string) {
 
 func torrentRelease(id string) core.Release {
 	return core.Release{ID: id, Name: "Movie.2024.1080p.WEB-DL-GRP", Indexer: "tz", Protocol: core.ProtocolTorrent, InfoHash: testHash, Size: 4 << 30}
+}
+
+// takeOne counts n down by one and reports whether it was positive.
+func takeOne(n *atomic.Int32) bool {
+	for {
+		v := n.Load()
+		if v <= 0 {
+			return false
+		}
+		if n.CompareAndSwap(v, v-1) {
+			return true
+		}
+	}
 }
