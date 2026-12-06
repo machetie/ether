@@ -19,12 +19,14 @@ type recordedChoice struct {
 	userID  int64
 	key     core.RatingKey
 	release core.Release
+	// titleOnly is core.ViewerChoiceTitleOnly of the recording context.
+	titleOnly bool
 }
 
-func (r *recordingChoiceResolver) RecordViewerChoice(_ context.Context, userID int64, title *core.Title, _ string, rel core.Release, _ *core.MediaInfo) error {
+func (r *recordingChoiceResolver) RecordViewerChoice(ctx context.Context, userID int64, title *core.Title, _ string, rel core.Release, _ *core.MediaInfo) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.records = append(r.records, recordedChoice{userID: userID, key: title.Key, release: rel})
+	r.records = append(r.records, recordedChoice{userID: userID, key: title.Key, release: rel, titleOnly: core.ViewerChoiceTitleOnly(ctx)})
 	return nil
 }
 
@@ -188,5 +190,60 @@ func TestViewerVersionChoiceFollowsResumeAfterSeconds(t *testing.T) {
 	h.m.PlaybackProgress(user.ID, "vela", movieKey, 35*time.Second, "playing")
 	if rec.count() != 1 {
 		t.Fatalf("at 35s with ResumeAfterSeconds=30 recorded %d choices, want 1", rec.count())
+	}
+}
+
+// A pick that fits under the quality ceiling the client declared records the
+// title row only; a pick above it, or any pick without a ceiling, is unchanged.
+func TestViewerVersionChoiceUnderClientCapIsTitleOnly(t *testing.T) {
+	h := newHarness(t, nil, []string{"rel-alt"})
+	rec := &recordingChoiceResolver{Resolver: h.resolver}
+	h.m.deps.Resolver = rec
+	user := &core.User{ID: 42, Username: "viewer"}
+	title := h.catalog.titles[movieKey]
+
+	cases := []struct {
+		name      string
+		cap       core.ClientQualityCap
+		rel       core.Release
+		wantTitle bool
+	}{
+		{"720 pick under 720 cap", core.ClientQualityCap{Height: 720}, core.Release{ID: "r720", Info: core.ReleaseInfo{Height: 720}}, true},
+		{"1080 pick above 720 cap", core.ClientQualityCap{Height: 720}, core.Release{ID: "r1080", Info: core.ReleaseInfo{Height: 1080}}, false},
+		{"1080 pick without cap", core.ClientQualityCap{}, core.Release{ID: "r1080b", Info: core.ReleaseInfo{Height: 1080}}, false},
+		{"unknown height under a cap", core.ClientQualityCap{Height: 720}, core.Release{ID: "rx"}, true},
+		{"bitrate cap only, small file", core.ClientQualityCap{BitrateKbps: 2000}, core.Release{ID: "rb1", Size: 400 << 20, Info: core.ReleaseInfo{Height: 1080}}, true},
+		{"bitrate cap only, big file", core.ClientQualityCap{BitrateKbps: 2000}, core.Release{ID: "rb2", Size: 20 << 30, Info: core.ReleaseInfo{Height: 1080}}, false},
+	}
+	for i, tc := range cases {
+		id := "s-cap-" + string(rune('a'+i))
+		s := &session{
+			id:         id,
+			ident:      identity{userID: user.ID, clientID: "plezy", key: movieKey},
+			user:       *user,
+			title:      title,
+			caps:       defaultCaps("plezy"),
+			prefer:     "slot:alt0",
+			clientCap:  tc.cap,
+			stopCancel: func() {},
+			cur:        &generation{res: &core.Resolution{Release: tc.rel}, info: core.MediaInfo{Duration: 100 * time.Minute}},
+		}
+		h.m.mu.Lock()
+		h.m.sessions[id] = s
+		h.m.mu.Unlock()
+		before := rec.count()
+		h.m.NoteStartPosition(id, 0)
+		for m := 1; m <= 6; m++ {
+			h.m.PlaybackProgress(user.ID, "plezy", movieKey, time.Duration(m)*time.Minute, "playing")
+		}
+		if rec.count() != before+1 {
+			t.Fatalf("%s: recorded %d choices, want 1", tc.name, rec.count()-before)
+		}
+		if got := rec.records[before].titleOnly; got != tc.wantTitle {
+			t.Fatalf("%s: titleOnly = %v, want %v", tc.name, got, tc.wantTitle)
+		}
+		h.m.mu.Lock()
+		delete(h.m.sessions, id)
+		h.m.mu.Unlock()
 	}
 }

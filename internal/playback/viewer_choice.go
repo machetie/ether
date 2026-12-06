@@ -118,6 +118,7 @@ func (m *Manager) observeViewerVersionChoice(s *session, position time.Duration,
 	s.choiceRecorded = true
 	rel := g.res.Release
 	selector := s.prefer
+	capImplied := s.clientCap.Set() && releaseFitsClientCap(rel, info, s.title, s.clientCap)
 	userID := s.ident.userID
 	title := *s.title
 	s.mu.Unlock()
@@ -129,6 +130,12 @@ func (m *Manager) observeViewerVersionChoice(s *session, position time.Duration,
 	}
 	ctx, cancel := context.WithTimeout(m.ctx, 3*time.Second)
 	defer cancel()
+	if capImplied {
+		// The pick fits under a ceiling the client declared, so it may be the
+		// cap's doing, not the viewer's taste: keep the title row (resume) but
+		// do not seed the show profile other episodes and devices would follow.
+		ctx = core.WithViewerChoiceTitleOnly(ctx)
+	}
 	if err := recorder.RecordViewerChoice(ctx, userID, &title, selector, rel, probed); err != nil && m.log != nil {
 		m.log.Debug("viewer version choice not saved", "user", userID, "title", title.Key, "err", err)
 	}
@@ -173,4 +180,20 @@ func (m *Manager) hasLiveOrCachedRelease(userID int64, key core.RatingKey, relea
 		}
 	}
 	return false
+}
+
+// releaseFitsClientCap says whether a release sits at or under the quality
+// ceiling a client declared. Unknown height or bitrate counts as fitting, so a
+// capped session never seeds the show profile on a guess.
+func releaseFitsClientCap(rel core.Release, info core.MediaInfo, title *core.Title, c core.ClientQualityCap) bool {
+	if c.Height > 0 && exceedsRuleHeight(c.Height, rel, info) {
+		return false
+	}
+	if c.BitrateKbps > 0 {
+		known := (!info.Estimated && info.BitrateKbps > 0) || rel.Size > 0
+		if known && !fitsRequestedBitrate(rel, info, title, c.BitrateKbps) {
+			return false
+		}
+	}
+	return true
 }

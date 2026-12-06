@@ -980,7 +980,23 @@ func (s *Server) resumeStartHint(ctx context.Context, pr *Request, p playRequest
 	return 0
 }
 
+// declaredQualityCap is the ceiling the client itself declared on this request
+// (videoResolution or a non-default maxVideoBitrate), read from the untrimmed
+// caps: sourceSelectionCaps zeroes the bitrate for Mobile clients.
+func (p *playRequest) declaredQualityCap() frontend.ClientQualityCap {
+	var c frontend.ClientQualityCap
+	if p.caps.ExplicitMaxHeight && p.caps.MaxHeight > 0 {
+		c.Height = p.caps.MaxHeight
+	}
+	if !p.caps.DefaultRemoteBitrate && p.caps.MaxBitrateKbps > 0 {
+		c.BitrateKbps = p.caps.MaxBitrateKbps
+	}
+	return c
+}
+
+// sourceDecisionContext is also where the declared ceiling joins the context.
 func (p *playRequest) sourceDecisionContext(ctx context.Context) context.Context {
+	ctx = frontend.WithClientQualityCap(ctx, p.declaredQualityCap())
 	if p.audioSel >= 0 || p.audioStream != nil || p.subSel >= 0 || p.subStream != nil {
 		return ctx
 	}
@@ -3790,7 +3806,18 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		}
 		s.observeClientAdmission(pr, caps)
 		// A restart after a track change keeps the release being watched.
-		ps, err = s.prepareIssuedVersion(context.WithValue(ctx, partDownloadCtxKey{}, download), pr, key, caps, releaseID, s.selections.get(pr.User.ID, int64(key)).audioStream, partAllowsFallback(download, key))
+		partCtx := context.WithValue(ctx, partDownloadCtxKey{}, download)
+		if caps.ExplicitMaxHeight && caps.MaxHeight > 0 || !caps.DefaultRemoteBitrate && caps.MaxBitrateKbps > 0 {
+			c := frontend.ClientQualityCap{}
+			if caps.ExplicitMaxHeight {
+				c.Height = caps.MaxHeight
+			}
+			if !caps.DefaultRemoteBitrate {
+				c.BitrateKbps = caps.MaxBitrateKbps
+			}
+			partCtx = frontend.WithClientQualityCap(partCtx, c)
+		}
+		ps, err = s.prepareIssuedVersion(partCtx, pr, key, caps, releaseID, s.selections.get(pr.User.ID, int64(key)).audioStream, partAllowsFallback(download, key))
 		if playbackAdmissionInterrupted(w, r, ctx) {
 			return
 		}

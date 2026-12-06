@@ -1151,6 +1151,11 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 					s.mu.Unlock()
 				}
 				s.claimed = true
+				if c := core.ClientQualityCapFrom(ctx); c.Set() {
+					s.mu.Lock()
+					s.clientCap = c
+					s.mu.Unlock()
+				}
 				m.mu.Unlock()
 				m.stopReplaced(promotedReplaced)
 				s.touch(now)
@@ -1478,6 +1483,7 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 	}()
 	s.preparedOnly = deferSupersession
 	s.prefer = prefer
+	s.clientCap = core.ClientQualityCapFrom(ctx)
 	s.offer = core.PlaybackVersionOfferDetails(ctx, prefer)
 	s.exact = exact
 	s.resetSpeed(m.now(), m.opts.SpeedGrace)

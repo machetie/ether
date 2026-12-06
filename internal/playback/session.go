@@ -248,13 +248,14 @@ type session struct {
 	viewerPosition        time.Duration // guarded by mu, from authenticated Plex timeline
 	viewerAt              time.Time
 	viewerState           string
-	viewing               viewingClock    // guarded by mu
-	choiceStartSet        bool            // guarded by mu; tracks real-play duration on an explicit version
-	choiceLastPos         time.Duration   // guarded by mu
-	choicePlayed          time.Duration   // guarded by mu
-	choiceRecorded        bool            // guarded by mu
-	exp                   experienceState // guarded by mu
-	stallObserved         int             // guarded by mu; timeline stalls evaluated against delivery
+	viewing               viewingClock          // guarded by mu
+	choiceStartSet        bool                  // guarded by mu; tracks real-play duration on an explicit version
+	choiceLastPos         time.Duration         // guarded by mu
+	choicePlayed          time.Duration         // guarded by mu
+	choiceRecorded        bool                  // guarded by mu
+	clientCap             core.ClientQualityCap // guarded by mu; latest quality ceiling the client declared
+	exp                   experienceState       // guarded by mu
+	stallObserved         int                   // guarded by mu; timeline stalls evaluated against delivery
 	timelineEnabled       bool
 	timelineStalls        int
 	timelineDecided       bool

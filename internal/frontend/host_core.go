@@ -292,6 +292,14 @@ func WithExplicitPlay(ctx context.Context) context.Context {
 	return core.WithExplicitPlay(ctx)
 }
 
+// ClientQualityCap is the quality ceiling a client declared (core.ClientQualityCap).
+type ClientQualityCap = core.ClientQualityCap
+
+// WithClientQualityCap records the client's declared quality ceiling on ctx.
+func WithClientQualityCap(ctx context.Context, c ClientQualityCap) context.Context {
+	return core.WithClientQualityCap(ctx, c)
+}
+
 // ExplicitPlay reports whether ctx is a viewer's explicit Play.
 func ExplicitPlay(ctx context.Context) bool {
 	return core.ExplicitPlay(ctx)

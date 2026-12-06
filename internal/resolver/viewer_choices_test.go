@@ -264,3 +264,32 @@ func TestViewerChoiceEpisodeShowProfileAndSilentFallback(t *testing.T) {
 		t.Fatalf("expected cleared show choice on ep2, got %+v, err=%v", s, err)
 	}
 }
+
+// A capped session's pick keeps its title row but never seeds the show row, so
+// a later episode of the show is not narrowed to the capped quality.
+func TestRecordViewerChoiceTitleOnlySkipsShowRow(t *testing.T) {
+	svc := New(&fakeIndexer{}, fakeHealth{}, openTestDB(t), testCfg(), Options{})
+	defer svc.Close()
+	ep1, ep2 := testEpisodeTitle(46298, 1, 10), testEpisodeTitle(46298, 1, 11)
+	rel := core.Release{ID: "ep10-720p", Name: "Show.S01E10.720p.BluRay.x264-GRP",
+		Info: core.ReleaseInfo{Title: "Show", Seasons: []int{1}, Episodes: []int{10}, Height: 720, Source: core.SourceBluRay}}
+
+	if err := svc.RecordViewerChoice(core.WithViewerChoiceTitleOnly(t.Context()), 7, ep1, "slot:alt1", rel, nil); err != nil {
+		t.Fatal(err)
+	}
+	if vc, ok := svc.ViewerChoiceFor(7, ep1.Key); !ok || vc.Scope != "title" || vc.Release.ID != rel.ID {
+		t.Fatalf("title row = %+v ok=%v", vc, ok)
+	}
+	req := core.ResolveRequest{Title: ep2, User: &core.User{ID: 7}, Client: appleTVCaps()}
+	if vc := svc.viewerShowChoiceForResolve(req); vc != nil {
+		t.Fatalf("title-only record seeded a show choice: %+v", vc)
+	}
+
+	// Without the flag the same pick still writes title + show (unchanged).
+	if err := svc.RecordViewerChoice(t.Context(), 7, ep1, "slot:alt1", rel, nil); err != nil {
+		t.Fatal(err)
+	}
+	if vc := svc.viewerShowChoiceForResolve(req); vc == nil || vc.Profile.Height != 720 {
+		t.Fatalf("plain record show choice = %+v", vc)
+	}
+}

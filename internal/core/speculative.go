@@ -66,3 +66,45 @@ func playMarkFrom(ctx context.Context) *playMark {
 	m, _ := ctx.Value(explicitPlayKey{}).(*playMark)
 	return m
 }
+
+// ClientQualityCap is the quality ceiling a client declared on the request
+// that opened a play (a Plex videoResolution or maxVideoBitrate limit, not a
+// server default). Zero fields mean no declared limit.
+type ClientQualityCap struct {
+	Height      int
+	BitrateKbps int
+}
+
+// Set reports whether the client declared any ceiling.
+func (c ClientQualityCap) Set() bool { return c.Height > 0 || c.BitrateKbps > 0 }
+
+type clientQualityCapKey struct{}
+
+// WithClientQualityCap records the client's declared quality ceiling on ctx.
+// A cap with no limits leaves ctx unchanged.
+func WithClientQualityCap(ctx context.Context, c ClientQualityCap) context.Context {
+	if !c.Set() {
+		return ctx
+	}
+	return context.WithValue(ctx, clientQualityCapKey{}, c)
+}
+
+// ClientQualityCapFrom returns the declared ceiling on ctx, or the zero value.
+func ClientQualityCapFrom(ctx context.Context) ClientQualityCap {
+	c, _ := ctx.Value(clientQualityCapKey{}).(ClientQualityCap)
+	return c
+}
+
+type viewerChoiceTitleOnlyKey struct{}
+
+// WithViewerChoiceTitleOnly asks RecordViewerChoice to save the title row
+// only, leaving the show-level profile preference alone.
+func WithViewerChoiceTitleOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, viewerChoiceTitleOnlyKey{}, true)
+}
+
+// ViewerChoiceTitleOnly reports whether ctx came from WithViewerChoiceTitleOnly.
+func ViewerChoiceTitleOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(viewerChoiceTitleOnlyKey{}).(bool)
+	return v
+}
