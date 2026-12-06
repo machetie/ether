@@ -1016,13 +1016,6 @@ func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.R
 		dec.profile.MinHeight = min(dec.profile.MinHeight, dec.profile.MaxHeight)
 	}
 	profile := dec.profile
-	// A height cap the client declared explicitly is the floor for this
-	// request: copies at that height are not below it, so they rank with the
-	// copies that meet the floor. Without one, copies under the profile's
-	// minimum stay a fallback.
-	if h := req.Client.PreferredSourceHeight; h >= 720 && req.Client.ExplicitMaxHeight && profile.MinHeight > h {
-		profile.MinHeight = h
-	}
 	if core.OnDemandPlayFrom(ctx) == nil && core.OnDemandStreamsAllowed(ctx) {
 		ctx = core.WithOnDemandPlay(ctx, &core.OnDemandPlay{})
 	}
@@ -1844,7 +1837,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	if req.Prefer == "" && pin == nil {
 		cands = s.demoteBackingOffUsenet(cands, &trace)
 	}
-	prioritizeOwnerTracksAt(cands, req.Client.PreferredSourceHeight)
+	prioritizeOwnerTracksAt(cands, declaredHeight(req.Client))
 	if pin == nil && titleVC == nil && showVC == nil {
 		s.preferReadyVelaVideoCopy(ctx, req, cands, &trace)
 	}
@@ -3005,8 +2998,12 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		}
 		hasSubs := releaseHasWantedSubtitles(rel, probe, probed, env.wantedSubs)
 		trackPreference := 0
+		// audioKnownWrong: the release declares its audio languages and the
+		// wanted one is not among them (an untagged release is not known wrong).
+		audioKnownWrong := false
 		if preferOriginal {
 			trackPreference = originalAudioPreference(langRel, t, original)
+			audioKnownWrong = trackPreference == 0 && len(langRel.Info.Languages) > 0
 		} else if langActive && !inferAddonOrder && len(wanted) > 0 &&
 			(prefLang != "" || probed && titleOriginalLanguage(t) != "") {
 			// Compatibility can break ties between releases carrying the same
@@ -3021,6 +3018,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			if matchesPreferred {
 				trackPreference = 1
 			}
+			audioKnownWrong = !langMatch.Matched && len(langRel.Info.Languages) > 0 && !probed
 		}
 		preferredSubtitles := langOK && preferSubs && hasSubs
 		// Within a quality group, prefer wanted subtitles even if the audio
@@ -3176,7 +3174,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		if addonOrdered {
 			cf = 0
 		}
-		cands = append(cands, candidate{media: probe, rangeFit: ct.rangeFit, videoPenalty: videoPenalty, videoProbed: probed && probe.Video() != nil, audio: audio, localFirst: localFirst(rc, rel, policyResult.Fallback, langOK), identityWeak: !pinned && identity.ambiguous(rel, t, sreq), identityConflict: namesake && identityEv == "" && episodeRegionConflict(rel, t), audioUnverified: audioUnverified, unverifiedLangs: unverifiedLangs, fallback: belowQuality, belowScore: belowScore, counted: sc.counted, policy: policyResult, rel: rel, trace: tr, verified: verified, langOK: langOK, preferredSubtitles: preferredSubtitles, trackPreference: trackPreference, subtitlePriority: subtitlePriority, langRank: langRank, starved: starved, bandwidth: bandwidth, preDeliveryBandwidth: baseBandwidth, deliveryDemotion: deliveryDemotion, delivery: delivery, yearGuessed: yearGuessed, cf: cf, keys: keys})
+		cands = append(cands, candidate{media: probe, rangeFit: ct.rangeFit, videoPenalty: videoPenalty, videoProbed: probed && probe.Video() != nil, audio: audio, localFirst: localFirst(rc, rel, policyResult.Fallback, langOK), identityWeak: !pinned && identity.ambiguous(rel, t, sreq), identityConflict: namesake && identityEv == "" && episodeRegionConflict(rel, t), audioUnverified: audioUnverified, unverifiedLangs: unverifiedLangs, fallback: belowQuality, belowScore: belowScore, counted: sc.counted, policy: policyResult, rel: rel, trace: tr, verified: verified, langOK: langOK, preferredSubtitles: preferredSubtitles, trackPreference: trackPreference, audioKnownWrong: audioKnownWrong, subtitlePriority: subtitlePriority, langRank: langRank, starved: starved, bandwidth: bandwidth, preDeliveryBandwidth: baseBandwidth, deliveryDemotion: deliveryDemotion, delivery: delivery, yearGuessed: yearGuessed, cf: cf, keys: keys})
 	}
 	if env.seaDex != nil && len(cands) > 0 {
 		s.addSeaDexScores(env.seaDex, cands, trace)

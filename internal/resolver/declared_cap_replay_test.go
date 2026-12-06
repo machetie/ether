@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -28,19 +29,31 @@ func TestDeclaredCapReplayLiveE20(t *testing.T) {
 	for _, c := range []struct {
 		name      string
 		preferred int
+		explicit  bool
+		dub720    bool // the 720p copies declare English audio only
 		want      string
 	}{
-		{"uncapped", 0, "sam1080"},
-		{"declared 720", 720, "720"},
+		{"uncapped", 0, false, false, "sam1080"},
+		{"declared 720", 720, true, false, "720"},
+		{"declared 720, 720p copies known dub-only", 720, true, true, "sam1080"},
+		{"preferred 720 without a declared cap", 720, false, false, "sam1080"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			releases := slices.Clone(releases)
+			if c.dub720 {
+				for i := range releases {
+					if releases[i].Info.Height == 720 {
+						releases[i].Info.Languages = []string{"english"}
+					}
+				}
+			}
 			cfg := testCfg()
 			cfg.Quality.Profiles = append(cfg.Quality.Profiles, core.QualityProfile{Name: "Anime 1080p", MinHeight: 1080, MaxHeight: 1080, FallbackBelowMin: true, Language: core.ProfileLanguageOriginal})
 			cfg.Quality.Default, cfg.Quality.DefaultAway = "Anime 1080p", "Anime 1080p"
 			cfg.Quality.Rules = nil
 			svc := New(&episodeChoiceIndexer{byEpisode: map[int][]core.Release{2: releases}}, fakeHealth{}, openTestDB(t), cfg, Options{})
 			defer svc.Close()
-			caps := core.ClientCaps{Protocol: "plex", Product: "Plezy", Platform: "Android", Device: "SM-S928B", MaxHeight: 1080, PreferredSourceHeight: c.preferred, ExplicitMaxHeight: c.preferred > 0,
+			caps := core.ClientCaps{Protocol: "plex", Product: "Plezy", Platform: "Android", Device: "SM-S928B", MaxHeight: 1080, PreferredSourceHeight: c.preferred, ExplicitMaxHeight: c.explicit,
 				VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac", "ac3", "eac3"}}
 			title := testEpisodeTitle(95396, 1, 2)
 			title.Language = "japanese"

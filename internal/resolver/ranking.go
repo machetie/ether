@@ -360,8 +360,9 @@ func preferredSource(mode string) string {
 func prioritizeOwnerTracks(cands []candidate) { prioritizeOwnerTracksAt(cands, 0) }
 
 // prioritizeOwnerTracksAt is prioritizeOwnerTracks for a request that declared
-// a height cap (preferred >= 720): a copy at that height keeps its place ahead
-// of taller copies, whatever their track preference.
+// an explicitly declared height cap (preferred >= 720, see declaredHeight): a
+// copy at that height keeps its place ahead of taller copies, whatever their
+// track preference, unless it is known to lack the wanted audio.
 func prioritizeOwnerTracksAt(cands []candidate, preferred int) {
 	if len(cands) < 2 || !slices.ContainsFunc(cands[1:], func(c candidate) bool {
 		return c.trackPreference != cands[0].trackPreference
@@ -369,7 +370,7 @@ func prioritizeOwnerTracksAt(cands []candidate, preferred int) {
 		return
 	}
 	atPreferred := func(c candidate) bool {
-		return preferred >= 720 && c.rel.Info.Height >= 720 && c.rel.Info.Height <= preferred
+		return preferred >= 720 && !c.audioKnownWrong && c.rel.Info.Height >= 720 && c.rel.Info.Height <= preferred
 	}
 	slices.SortStableFunc(cands, func(a, b candidate) int {
 		if a.identityWeak != b.identityWeak {
@@ -435,4 +436,13 @@ func grantedLocalFile(rel core.Release) bool {
 // file outside every Never-play fallback tier, in an accepted audio language.
 func localFirst(rc rankContext, rel core.Release, policyFallback int, langOK bool) bool {
 	return rc.preferLocal && grantedLocalFile(rel) && policyFallback == 0 && langOK
+}
+
+// declaredHeight is the height cap the client explicitly declared, 0 when the
+// preferred source height is only a default.
+func declaredHeight(caps core.ClientCaps) int {
+	if caps.ExplicitMaxHeight && caps.PreferredSourceHeight >= 720 {
+		return caps.PreferredSourceHeight
+	}
+	return 0
 }
