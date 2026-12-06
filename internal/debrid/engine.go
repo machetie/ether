@@ -50,6 +50,13 @@ const (
 	// open but stops sending would otherwise hold a block's flight (and
 	// every reader waiting on it) for the file's lifetime.
 	bodyStallTimeout = 15 * time.Second
+	// pluginFirstByteWait bounds the wait for the FIRST body byte of a
+	// demand read on a plugin direct stream (Payload.PluginStream). An
+	// Easynews region nobody has read recently needs 30-150 s before its
+	// first byte (measured), far past bodyStallTimeout; cancelling and
+	// re-asking does not shorten it, so the demand read holds one
+	// connection. Later bytes keep bodyStallTimeout.
+	pluginFirstByteWait = 180 * time.Second
 )
 
 // errRunCancelled marks blocks whose read-ahead run was cancelled by a
@@ -59,6 +66,11 @@ var errRunCancelled = errors.New("debrid: read-ahead cancelled")
 // errBodyStalled is a media response that delivered no bytes for
 // bodyStallTimeout; the read is retried from the block it stopped in.
 var errBodyStalled = errors.New("debrid: media response stalled")
+
+// errFirstByteStalled is a plugin stream's demand read that got no body
+// byte within pluginFirstByteWait. The wait was the retry budget, so the
+// range fails instead of asking again. It is also an errBodyStalled.
+var errFirstByteStalled = fmt.Errorf("%w before the first byte", errBodyStalled)
 
 // EngineOptions configure an Engine.
 type EngineOptions struct {
@@ -96,6 +108,9 @@ type Engine struct {
 	delay time.Duration
 	block int64
 	stall time.Duration // bodyStallTimeout; tests shorten it
+	// firstByte is how long a demand read on a plugin stream waits for the
+	// first body byte (pluginFirstByteWait; tests shorten it).
+	firstByte time.Duration
 
 	// limit caps connections per media host across both owned transports;
 	// backoff spaces requests to a host whose connections keep failing.
@@ -209,7 +224,7 @@ func streamingTransport(limit *connCap, cap egress.Capability) *http.Transport {
 // NewEngine wraps inner with debrid streaming.
 func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	e := &Engine{svc: svc, inner: opts.Inner, inHC: opts.Health, cache: opts.Cache, hc: opts.HTTPClient, hedge: opts.HedgeClient,
-		log: opts.Logger, now: opts.Now, delay: opts.HedgeDelay, block: opts.BlockSize, stall: bodyStallTimeout, files: map[string]*remoteFile{}}
+		log: opts.Logger, now: opts.Now, delay: opts.HedgeDelay, block: opts.BlockSize, stall: bodyStallTimeout, firstByte: pluginFirstByteWait, files: map[string]*remoteFile{}}
 	if e.inHC == nil {
 		e.inHC, _ = opts.Inner.(core.HealthChecker)
 	}
@@ -1554,7 +1569,9 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 			} else {
 				_, err = io.ReadFull(body, buf)
 			}
-			if err == nil || reqCtx.Err() != nil || bodyRetries >= maxRangeAttempts-1 {
+			if err == nil || reqCtx.Err() != nil || bodyRetries >= maxRangeAttempts-1 || errors.Is(err, errFirstByteStalled) {
+				// A first byte that outlasted the plugin first-byte wait used the
+				// retry budget already; asking again would hold for it again.
 				break
 			}
 			// Headers and the first byte can succeed before the CDN drops
@@ -2228,6 +2245,12 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 		addr = dialAddr(u)
 	}
 	priority := func() bool { return gateUrgent(ctx) }
+	// A demand read of a plugin stream waits for its first byte on one
+	// connection: no hedge duplicate, no cancel at bodyStallTimeout.
+	pluginDemand := func(c context.Context) bool {
+		p, ok := c.Value(directKey{}).(Payload)
+		return ok && p.PluginStream && urgent
+	}
 	send := func(c context.Context, hc *http.Client, w *connWatch, host func()) (*http.Response, timing, error) {
 		var once sync.Once
 		release := func() { once.Do(func() { host(); <-slots }) }
@@ -2242,7 +2265,11 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 				// also when this answer loses a hedge race.
 				e.reduceHostCap(resp.Request.URL.String())
 			}
-			resp.Body = newStallBody(resp.Body, e.stall, stop, release)
+			sb := newStallBody(resp.Body, e.stall, stop, release)
+			if pluginDemand(c) && e.firstByte > e.stall {
+				sb.first = e.firstByte
+			}
+			resp.Body = sb
 		}
 		return resp, tm, err
 	}
@@ -2295,7 +2322,7 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 			return nil, timing{}, err
 		}
 	}
-	if !urgent || !priority() || e.delay < 0 {
+	if !urgent || !priority() || e.delay < 0 || pluginDemand(ctx) {
 		return send(ctx, e.hc, nil, host)
 	}
 	type result struct {
@@ -2498,7 +2525,9 @@ type stallBody struct {
 	stop    context.CancelFunc
 	release func()
 	d       time.Duration
-	timer   *time.Timer // nil when d <= 0
+	first   time.Duration // limit until the first byte arrives; 0 = d
+	started bool          // a Read has returned bytes (Read is single-reader)
+	timer   *time.Timer   // nil when d <= 0
 	fired   atomic.Bool
 }
 
@@ -2515,11 +2544,21 @@ func (b *stallBody) Read(p []byte) (int, error) {
 	if b.timer == nil {
 		return b.rc.Read(p)
 	}
-	b.timer.Reset(b.d)
+	limit := b.d
+	if !b.started && b.first > limit {
+		limit = b.first
+	}
+	b.timer.Reset(limit)
 	n, err := b.rc.Read(p)
 	b.timer.Stop()
 	if err != nil && b.fired.Load() {
 		err = errBodyStalled
+		if !b.started && b.first > 0 {
+			err = errFirstByteStalled
+		}
+	}
+	if n > 0 {
+		b.started = true
 	}
 	return n, err
 }
