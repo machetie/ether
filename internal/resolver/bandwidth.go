@@ -31,9 +31,14 @@ func favorRequestedSource(cands []candidate, caps core.ClientCaps) {
 			return c.rel.Info.Height >= 720 && !c.identityWeak && !c.identityConflict && !c.audioUnverified && !c.starved && !c.belowScore && c.langOK
 		}
 		fitsCap := func(c candidate) bool { return cleanHD(c) && c.bandwidth > 0 }
+		// A below-floor copy fits only when no copy that meets the floor does.
+		if slices.ContainsFunc(cands, func(c candidate) bool { return fitsCap(c) && !c.fallback }) {
+			plain := fitsCap
+			fitsCap = func(c candidate) bool { return plain(c) && !c.fallback }
+		}
 		if slices.ContainsFunc(cands, fitsCap) {
 			sort.SliceStable(cands, func(i, j int) bool {
-				return fitsCap(cands[i]) && !fitsCap(cands[j]) && cands[j].bandwidth <= 0
+				return fitsCap(cands[i]) && !fitsCap(cands[j]) && (cands[j].bandwidth <= 0 || cands[j].fallback)
 			})
 		} else if caps.MaxBitrateKbps <= 12000 && !slices.ContainsFunc(cands, func(c candidate) bool { return c.bandwidth > 0 }) {
 			hd1080 := func(c candidate) bool { return cleanHD(c) && c.rel.Info.Height <= 1080 }
@@ -49,7 +54,11 @@ func favorRequestedSource(cands []candidate, caps core.ClientCaps) {
 		suitable := func(c candidate) bool {
 			return c.rel.Info.Height >= 720 && c.rel.Info.Height <= caps.PreferredSourceHeight && !c.identityWeak && !c.identityConflict && !c.audioUnverified && !c.starved && !c.belowScore && c.langOK
 		}
+		nonFallbackSuitable := slices.ContainsFunc(cands, func(c candidate) bool { return suitable(c) && !c.fallback })
 		rank := func(c candidate) int {
+			if c.fallback && nonFallbackSuitable {
+				return 3
+			}
 			if !suitable(c) {
 				return 2
 			}
