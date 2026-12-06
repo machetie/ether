@@ -1022,6 +1022,7 @@ func (p *playRequest) sourceSelectionCaps() frontend.ClientCaps {
 		// a bitrate default alone never does.
 		if p.opts.MaxHeight >= 720 && !p.opts.DirectPlay && !p.opts.DirectStream && p.caps.ExplicitMaxHeight {
 			caps.PreferredSourceHeight = p.opts.MaxHeight
+			caps.ExplicitMaxHeight = true
 		}
 		if caps.NoVideoTranscode && p.caps.MaxHeight > 0 && (caps.MaxHeight == 0 || p.caps.MaxHeight < caps.MaxHeight) {
 			caps.MaxHeight = p.caps.MaxHeight

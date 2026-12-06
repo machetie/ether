@@ -357,11 +357,19 @@ func preferredSource(mode string) string {
 
 // prioritizeOwnerTracks restores audio preference after soft quality and
 // delivery promotions, keeping identity and required-audio checks first.
-func prioritizeOwnerTracks(cands []candidate) {
+func prioritizeOwnerTracks(cands []candidate) { prioritizeOwnerTracksAt(cands, 0) }
+
+// prioritizeOwnerTracksAt is prioritizeOwnerTracks for a request that declared
+// a height cap (preferred >= 720): a copy at that height keeps its place ahead
+// of taller copies, whatever their track preference.
+func prioritizeOwnerTracksAt(cands []candidate, preferred int) {
 	if len(cands) < 2 || !slices.ContainsFunc(cands[1:], func(c candidate) bool {
 		return c.trackPreference != cands[0].trackPreference
 	}) {
 		return
+	}
+	atPreferred := func(c candidate) bool {
+		return preferred >= 720 && c.rel.Info.Height >= 720 && c.rel.Info.Height <= preferred
 	}
 	slices.SortStableFunc(cands, func(a, b candidate) int {
 		if a.identityWeak != b.identityWeak {
@@ -375,6 +383,12 @@ func prioritizeOwnerTracks(cands []candidate) {
 				return 1
 			}
 			return -1
+		}
+		if atPreferred(a) != atPreferred(b) {
+			if atPreferred(a) {
+				return -1
+			}
+			return 1
 		}
 		// A copy below the profile's floor never outranks one that meets it.
 		if a.fallback != b.fallback {

@@ -260,6 +260,8 @@ type TraceLimits struct {
 	ProfileConfiguredMaxHeight *int `json:"profileConfiguredMaxHeight,omitempty"`
 	ClientMaxHeight            int  `json:"clientMaxHeight"`
 	ClientMaxBitrateKbps       int  `json:"clientMaxBitrateKbps"`
+	// ClientPreferredSourceHeight is the declared height the request ranks for.
+	ClientPreferredSourceHeight int `json:"clientPreferredSourceHeight,omitempty"`
 	// AllowHDR and AllowDolbyVision are the profile's HDR policy after
 	// the client clamp. A support capture uses them to show an SDR-only
 	// ceiling without reading the owner's settings file.
@@ -1014,6 +1016,13 @@ func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.R
 		dec.profile.MinHeight = min(dec.profile.MinHeight, dec.profile.MaxHeight)
 	}
 	profile := dec.profile
+	// A height cap the client declared explicitly is the floor for this
+	// request: copies at that height are not below it, so they rank with the
+	// copies that meet the floor. Without one, copies under the profile's
+	// minimum stay a fallback.
+	if h := req.Client.PreferredSourceHeight; h >= 720 && req.Client.ExplicitMaxHeight && profile.MinHeight > h {
+		profile.MinHeight = h
+	}
 	if core.OnDemandPlayFrom(ctx) == nil && core.OnDemandStreamsAllowed(ctx) {
 		ctx = core.WithOnDemandPlay(ctx, &core.OnDemandPlay{})
 	}
@@ -1163,7 +1172,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	var choiceReason string
 	optimisticPick := false
 	requestedPreference, preferredOnly := req.Prefer, req.PreferredOnly
-	trace.Limits = &TraceLimits{ProfileMinHeight: profile.MinHeight, ProfileMaxHeight: profile.MaxHeight, ProfileConfiguredMaxHeight: traceConfiguredMaxHeight(profile), ClientMaxHeight: req.Client.MaxHeight, ClientMaxBitrateKbps: req.Client.MaxBitrateKbps, AllowHDR: profile.AllowHDR, AllowDolbyVision: profile.AllowDolbyVision}
+	trace.Limits = &TraceLimits{ProfileMinHeight: profile.MinHeight, ProfileMaxHeight: profile.MaxHeight, ProfileConfiguredMaxHeight: traceConfiguredMaxHeight(profile), ClientMaxHeight: req.Client.MaxHeight, ClientPreferredSourceHeight: req.Client.PreferredSourceHeight, ClientMaxBitrateKbps: req.Client.MaxBitrateKbps, AllowHDR: profile.AllowHDR, AllowDolbyVision: profile.AllowDolbyVision}
 	if debuggate.Enabled(ctx, s.logger()) {
 		s.logger().Debug("resolver: resolve start",
 			"title_key", t.Key,
@@ -1835,7 +1844,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	if req.Prefer == "" && pin == nil {
 		cands = s.demoteBackingOffUsenet(cands, &trace)
 	}
-	prioritizeOwnerTracks(cands)
+	prioritizeOwnerTracksAt(cands, req.Client.PreferredSourceHeight)
 	if pin == nil && titleVC == nil && showVC == nil {
 		s.preferReadyVelaVideoCopy(ctx, req, cands, &trace)
 	}
