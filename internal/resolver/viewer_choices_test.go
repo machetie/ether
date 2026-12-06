@@ -293,3 +293,47 @@ func TestRecordViewerChoiceTitleOnlySkipsShowRow(t *testing.T) {
 		t.Fatalf("plain record show choice = %+v", vc)
 	}
 }
+
+// A show row recorded by an uncapped play must not override a height cap the
+// client now declares: the capped request prefers a copy at that height when
+// one exists, else keeps the saved series version.
+func TestShowChoiceYieldsToDeclaredHeightCap(t *testing.T) {
+	ctx := context.Background()
+	svc := New(&episodeChoiceIndexer{byEpisode: map[int][]core.Release{
+		2: {
+			{ID: "ep2-1080p", Indexer: "idx", Protocol: core.ProtocolUsenet, Size: 6 << 30, Name: "Severance.S01E02.1080p.BluRay.x264-GRP",
+				Info: core.ReleaseInfo{Title: "Severance", Seasons: []int{1}, Episodes: []int{2}, Height: 1080, Source: core.SourceBluRay, VideoCodec: "h264", AudioCodec: "aac"}},
+			{ID: "ep2-720p", Indexer: "idx", Protocol: core.ProtocolUsenet, Size: 2 << 30, Name: "Severance.S01E02.720p.BluRay.x264-GRP",
+				Info: core.ReleaseInfo{Title: "Severance", Seasons: []int{1}, Episodes: []int{2}, Height: 720, Source: core.SourceBluRay, VideoCodec: "h264", AudioCodec: "aac"}},
+		},
+		3: {
+			{ID: "ep3-1080p", Indexer: "idx", Protocol: core.ProtocolUsenet, Size: 6 << 30, Name: "Severance.S01E03.1080p.BluRay.x264-GRP",
+				Info: core.ReleaseInfo{Title: "Severance", Seasons: []int{1}, Episodes: []int{3}, Height: 1080, Source: core.SourceBluRay, VideoCodec: "h264", AudioCodec: "aac"}},
+		},
+	}}, fakeHealth{}, openTestDB(t), testCfg(), Options{})
+	defer svc.Close()
+	viewer := &core.User{ID: 7}
+	picked := core.Release{ID: "ep1-1080p", Name: "Severance.S01E01.1080p.BluRay.x264-GRP",
+		Info: core.ReleaseInfo{Title: "Severance", Seasons: []int{1}, Episodes: []int{1}, Height: 1080, Source: core.SourceBluRay}}
+	if err := svc.RecordViewerChoice(ctx, viewer.ID, testEpisodeTitle(95396, 1, 1), "slot:alt1", picked, nil); err != nil {
+		t.Fatal(err)
+	}
+	capped := func(ep int, preferred int) string {
+		caps := appleTVCaps()
+		caps.PreferredSourceHeight = preferred
+		res, err := svc.Resolve(ctx, core.ResolveRequest{Title: testEpisodeTitle(95396, 1, ep), User: viewer, Client: caps})
+		if err != nil {
+			t.Fatalf("ep%d preferred %d: %v", ep, preferred, err)
+		}
+		return res.Release.ID
+	}
+	if got := capped(2, 0); got != "ep2-1080p" {
+		t.Fatalf("no cap = %s, want the saved series version ep2-1080p", got)
+	}
+	if got := capped(2, 720); got != "ep2-720p" {
+		t.Fatalf("720 cap = %s, want ep2-720p", got)
+	}
+	if got := capped(3, 720); got != "ep3-1080p" {
+		t.Fatalf("720 cap without a 720p copy = %s, want ep3-1080p", got)
+	}
+}

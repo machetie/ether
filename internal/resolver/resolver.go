@@ -1331,6 +1331,12 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	}
 
 	showVC := s.viewerShowChoiceForResolve(req)
+	// A saved series version taller than the height this client now declares
+	// (a cap it set after that pick) yields to the declared height; a series
+	// row only ever records an uncapped pick.
+	if showVC != nil && req.Client.PreferredSourceHeight >= 720 && showVC.Profile.Height > req.Client.PreferredSourceHeight {
+		showVC = nil
+	}
 	if pin != nil && (showVC == nil || s.profileMatchesRelease(showVC.Profile, pin.Release)) {
 		return resolveOwnerPin()
 	}
