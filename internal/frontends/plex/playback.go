@@ -3737,7 +3737,7 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 	}
 	// A decision can admit a replacement for this Part. Keep subsequent
 	// reads on that same source, including range requests.
-	if releaseID != "" && !download {
+	if releaseID != "" && partKeepsAdmittedRelease(download, key) {
 		if admitted, ok := s.playIDs.admittedPartRelease(ik, id); ok {
 			partRelease = admitted
 		}
@@ -3790,7 +3790,7 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		}
 		s.observeClientAdmission(pr, caps)
 		// A restart after a track change keeps the release being watched.
-		ps, err = s.prepareIssuedVersion(ctx, pr, key, caps, releaseID, s.selections.get(pr.User.ID, int64(key)).audioStream, !download)
+		ps, err = s.prepareIssuedVersion(context.WithValue(ctx, partDownloadCtxKey{}, download), pr, key, caps, releaseID, s.selections.get(pr.User.ID, int64(key)).audioStream, partAllowsFallback(download, key))
 		if playbackAdmissionInterrupted(w, r, ctx) {
 			return
 		}

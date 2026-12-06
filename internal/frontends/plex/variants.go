@@ -695,6 +695,25 @@ func versionSourceUnavailable(err error) bool {
 		errors.Is(err, frontend.ErrArticleMissing) || errors.Is(err, frontend.ErrArchiveUnstreamable)
 }
 
+// partDownloadCtxKey carries handlePart's download flag to the fallback log line.
+type partDownloadCtxKey struct{}
+
+// partAllowsFallback says whether a Part read may fall back to the automatic
+// selection when the release its id was issued for can no longer be opened.
+// Plugin kind tracks are read as download ranges, and a plugin source is one
+// copy of a track rather than a version the viewer chose, so they fall back
+// whatever the query; every other item keeps the exact release on download=1.
+func partAllowsFallback(download bool, key frontend.RatingKey) bool {
+	return !download || key.IsPluginKey()
+}
+
+// partKeepsAdmittedRelease says whether later Part reads stay on the release a
+// decision admitted. Plugin tracks do so on download=1 reads too, or each range
+// read would re-open the stale issued release and then fall back again.
+func partKeepsAdmittedRelease(download bool, key frontend.RatingKey) bool {
+	return !download || key.IsPluginKey()
+}
+
 func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, audio *frontend.StreamInfo, allowFallback bool) (*frontend.PlaySession, error) {
 	ik := s.playIdentityFor(pr, key)
 	slot := frontend.IsExplicitVersionSlotSelector(selector)
@@ -705,11 +724,16 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 	}
 	release := frontend.ExactVersionRelease(selector, offer)
 	restart, pinned := s.restartRelease(ik, selector)
+	fellBack := func(issued string, err error) {
+		download, _ := ctx.Value(partDownloadCtxKey{}).(bool)
+		s.log.Info("plex part: issued release unavailable, falling back", "key", key, "release", issued, "err", err, "download", download)
+	}
 	if pinned {
 		ps, err := s.prepareForRelease(ctx, pr.User, key, caps, restart, true)
 		if !allowFallback || !versionSourceUnavailable(err) || ctx.Err() != nil {
 			return ps, err
 		}
+		fellBack(restart, err)
 	}
 	if release != "" && (!pinned || release != restart) {
 		if !key.IsPluginKey() {
@@ -721,6 +745,7 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 		if !allowFallback || !versionSourceUnavailable(err) || ctx.Err() != nil {
 			return ps, err
 		}
+		fellBack(release, err)
 	}
 	if slot && issued {
 		if !allowFallback {

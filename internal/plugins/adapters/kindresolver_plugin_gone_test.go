@@ -395,3 +395,28 @@ func TestPluginStreamUnavailableIsNotRefused(t *testing.T) {
 		t.Fatalf("resolve calls %v host_refused %v, want one call with none", g.excludes, g.hostRefused)
 	}
 }
+
+// A Part id issued for release A reaches the resolver after the decision of the
+// same press opened B (A refused, forgotten). Preferring A fails again again (here the plugin's 404 on A, in the traced case ErrNotAvailable); the automatic open serves the saved winner B with no new
+// /resolve.
+func TestStaleIssuedReleaseNeedsAutomaticOpen(t *testing.T) {
+	g := newGoneRig(t)
+	g.answer = answerUnlessExcluded
+	g.setStatus("A", 404)
+	if got := g.press(t); got != "audio:/B.flac" {
+		t.Fatalf("decision served %q, want B", got)
+	}
+	if g.savedID(t) != "B" {
+		t.Fatalf("saved winner = %q, want B", g.savedID(t))
+	}
+	if _, err := g.kr.OpenKindSource(context.Background(), g.viewer, g.item.Key, "A", nil); err == nil {
+		t.Fatal("open stale A succeeded, want a failure")
+	}
+	before := g.resolveCalls()
+	if got := g.press(t); got != "audio:/B.flac" {
+		t.Fatalf("automatic open served %q, want B", got)
+	}
+	if n := g.resolveCalls(); n != before {
+		t.Fatalf("automatic open ran %d new /resolve calls, want 0", n-before)
+	}
+}
