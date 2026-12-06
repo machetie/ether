@@ -1844,7 +1844,11 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 		inputArgs = append(inputArgs, "-hwaccel", "videotoolbox")
 	case accel == AccelNVENC && decodeOK:
 		inputArgs = append(inputArgs, "-hwaccel", "cuda")
-	case accel == AccelQSV && s.Features.hwaccels["qsv"] && decodeOK:
+	case accel == AccelQSV && s.Features.hwaccels["qsv"] && decodeOK && !(burn && !pic.tonemap && v.BitDepth > 8):
+		// QSV frames from a 10-bit source cannot feed the software subtitles
+		// filter (ffmpeg: "Impossible to convert between the formats ...
+		// src: qsv"). Decode in software, as the hardware-decode fallback
+		// would, so the first run does not fail after the source opens.
 		inputArgs = append(inputArgs, qsvSoftwareFilterInput(s.gpuDecodeRoute(v))...)
 	case accel == AccelAMF && decodeOK:
 		route := s.gpuDecodeRoute(v)
