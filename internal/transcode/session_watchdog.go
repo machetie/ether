@@ -31,8 +31,17 @@ func (w *runWatchdog) check(s *Session, r *run) {
 	budget := min(s.m.opts.manifestWait, s.m.opts.segmentTimeout) / 2
 	timeout := s.m.opts.stallTimeout
 	now := time.Now()
+	// A text-burn run (libass "subtitles" filter) reads its whole subtitle
+	// track from the source before frame 0. While that input still delivers
+	// bytes, silence is preloading, not a stall; bounded by burnPreloadGrace.
+	burnPreload := r.textBurn && timeout > 0 && r.produced == 0 && time.Since(r.started) < burnPreloadGrace && r.burnInput.flowing(now, timeout)
+	if burnPreload {
+		r.progressMu.Lock()
+		burnPreload = r.progress.Frame == 0
+		r.progressMu.Unlock()
+	}
 	decodeFlowing := r.decodeCorruption != nil && timeout > 0 && r.decodeInput.flowing(now, timeout)
-	if s.isDASH() && !s.liveInput && !s.closed && s.cur == r && !r.finished && !r.stopped && !r.stalled && !r.paused && r.hw && !s.forceCPU && !s.inputFailed && r.produced == 0 && budget > 0 && time.Since(r.started) >= budget {
+	if s.isDASH() && !s.liveInput && !s.closed && s.cur == r && !r.finished && !r.stopped && !r.stalled && !r.paused && r.hw && !s.forceCPU && !s.inputFailed && r.produced == 0 && !burnPreload && budget > 0 && time.Since(r.started) >= budget {
 		select {
 		case <-r.proc.Done():
 			return
@@ -63,7 +72,7 @@ func (w *runWatchdog) check(s *Session, r *run) {
 	r.progressMu.Unlock()
 	// A subtitle request waiting on this run is a client waiting too.
 	waiting := decodeFlowing || len(s.inflight) > 0 || s.subtitleDemandLocked(r.track) >= r.next()
-	if w.at.IsZero() || !waiting || r.paused || progress.Frame > w.frame || (!decodeFlowing && progress.OutTime > w.out) || r.produced > w.segments {
+	if w.at.IsZero() || !waiting || burnPreload || r.paused || progress.Frame > w.frame || (!decodeFlowing && progress.OutTime > w.out) || r.produced > w.segments {
 		w.at = now
 		w.frame = progress.Frame
 		w.out = progress.OutTime
@@ -109,3 +118,7 @@ func (s *Session) takeStallRetry(now time.Time) bool {
 	s.stallRestarts = append(kept, now)
 	return true
 }
+
+// burnPreloadGrace caps how long a text-burn run may stay frameless while its
+// input is still being read.
+const burnPreloadGrace = 4 * time.Minute

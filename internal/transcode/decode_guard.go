@@ -160,6 +160,24 @@ func trackDecodeInput(input string, lease core.EncoderInputLease) decodeInput {
 	return decodeInput{local: err == nil && stat.Mode().IsRegular()}
 }
 
+// consumedInput tracks completed source writes only: a text-burn preload
+// counts as alive while the encoder keeps reading, never on a held write.
+type consumedInput struct {
+	lease interface{ EncoderInputWroteSince(time.Time) bool }
+}
+
+func trackConsumedInput(input string, lease core.EncoderInputLease) consumedInput {
+	if !isNetworkURL(input) {
+		return consumedInput{}
+	}
+	wrote, _ := lease.(interface{ EncoderInputWroteSince(time.Time) bool })
+	return consumedInput{lease: wrote}
+}
+
+func (in consumedInput) flowing(now time.Time, timeout time.Duration) bool {
+	return in.lease != nil && in.lease.EncoderInputWroteSince(now.Add(-timeout/2))
+}
+
 func (in decodeInput) flowing(now time.Time, timeout time.Duration) bool {
 	return in.local || (in.lease != nil && in.lease.EncoderInputFlowingSince(now.Add(-timeout/2)))
 }

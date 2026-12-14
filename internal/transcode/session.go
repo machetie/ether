@@ -351,6 +351,8 @@ type run struct {
 	decodeCorruption    *decodeCorruption
 	decodeInput         decodeInput
 	hardwareInit        hardwareInitCheck
+	textBurn            bool
+	burnInput           consumedInput
 	decodeFallback      string // guarded by Session.mu
 	releaseID           string
 	previewTap          *previewTap
