@@ -43,6 +43,10 @@ var (
 	// release's own PAR2 index (a wrong or damaged upload that yEnc CRCs
 	// cannot catch). It wraps ErrCorrupt, so it is a rejection.
 	ErrPar2Mismatch = fmt.Errorf("stream: content does not match the release's par2 checksums: %w", archive.ErrCorrupt)
+	// ErrTruncatedVideo: the video was cut off before it was posted, so its own
+	// header declares more bytes than it has. It wraps ErrCorrupt, so it is a
+	// rejection.
+	ErrTruncatedVideo = fmt.Errorf("stream: video is shorter than its header says: %w", archive.ErrCorrupt)
 	// ErrClosed is returned by ReadAt after Close.
 	ErrClosed = errors.New("stream: source closed")
 )

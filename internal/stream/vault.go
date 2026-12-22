@@ -392,6 +392,9 @@ func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
 			b.e.putHot(b.rel, segKey{b.rel.digest, pf.segBase}, &segData{data: head, fileSize: v.Size})
 		}
 	}
+	if b.checkVideoLength(ctx, p, true) != nil {
+		return nil, nil // plan again: build rejects it or finds another copy
+	}
 	if err := b.rel.verifyPar2(ctx, p, b.prio, b.fo, false); err != nil {
 		return nil, err
 	}

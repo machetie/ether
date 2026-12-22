@@ -345,7 +345,7 @@ func (b *builder) build(ctx context.Context) (_ *plan, err error) {
 		}
 		b.memberISOs = nil
 		scanStart := debuggate.Start(ctx, b.e.log)
-		p, err := b.planFor(ctx, c)
+		p, err := b.planComplete(ctx, c)
 		if IsRejection(err) && c.set != nil && !c.set.Fallback {
 			for _, alt := range archiveAlternates(cands, c) {
 				if ctx.Err() != nil {
@@ -353,7 +353,7 @@ func (b *builder) build(ctx context.Context) (_ *plan, err error) {
 				}
 				triedAlternates[alt.set] = true
 				b.memberISOs = nil
-				alternatePlan, alternateErr := b.planFor(ctx, alt)
+				alternatePlan, alternateErr := b.planComplete(ctx, alt)
 				if alternateErr == nil {
 					p, err = alternatePlan, nil
 					break
