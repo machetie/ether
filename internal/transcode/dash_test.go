@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -485,6 +487,92 @@ func TestDASHSwapInput(t *testing.T) {
 	if r := media(t, s, 0, 1); r.Code != 200 || strings.Contains(r.Body.String(), "source/b") {
 		t.Errorf("segment 1 after swap: %d", r.Code)
 	}
+}
+
+// A replacement can be shorter than the original, whose length the manifest
+// keeps. FFmpeg started past its end reads no packets and the fMP4 muxer
+// exits with an error; that must end the title and leave the hardware alone.
+func TestDASHShorterReplacementEndsTitle(t *testing.T) {
+	const eac3 = "No filtered frames for output stream, trying to initialize anyway.\n[mp4 @ 0x1] Cannot write moov atom before EAC3 packets parsed."
+	start := func(t *testing.T, failFrom float64) (*fakeRunner, *Session) {
+		t.Helper()
+		fr := newFakeRunner()
+		fr.failStart = func(args []string) (string, bool) {
+			at, _ := strconv.ParseFloat(argValue(args, "-ss"), 64)
+			return eac3, strings.HasSuffix(argValue(args, "-i"), "/b") && argValue(args, "-c:v") != "libx264" && at >= failFrom
+		}
+		m := newTestManager(t, fr, config.Transcode{HWAccel: "auto"})
+		req := transcodeRequest(t, "short")
+		req.Protocol = core.ProtocolDASH
+		req.Info.Duration = 40 * time.Second
+		s := startDASHSession(t, m, req)
+		if r := media(t, s, 0, 0); r.Code != 200 {
+			t.Fatalf("segment 0: %d", r.Code)
+		}
+		fr.mu.Lock()
+		fr.dashEnd = 26 * time.Second
+		fr.mu.Unlock()
+		short := req.Info
+		short.Duration = 26 * time.Second
+		if err := s.SwapInput(t.Context(), "http://127.0.0.1:1/source/b", short, 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		return fr, s
+	}
+	encoders := func(fr *fakeRunner) (got []string) {
+		fr.mu.Lock()
+		defer fr.mu.Unlock()
+		for _, args := range fr.starts {
+			got = append(got, argValue(args, "-c:v"))
+		}
+		return got
+	}
+	last := func(s *Session) int {
+		n := 0
+		for s.segStart(n+1) < 26*time.Second {
+			n++
+		}
+		return n
+	}
+
+	t.Run("played to the end", func(t *testing.T) {
+		fr, s := start(t, 26)
+		end := last(s)
+		for n := int(10 * time.Second / s.segDur); n <= end; n++ {
+			if r := media(t, s, 0, n); r.Code != 200 {
+				t.Fatalf("segment %d: %d", n, r.Code)
+			}
+		}
+		starts := fr.startCount()
+		if r := media(t, s, 0, end+1); r.Code != http.StatusNotFound {
+			t.Errorf("segment past the end: %d", r.Code)
+		}
+		if fr.startCount() != starts {
+			t.Errorf("FFmpeg was started past the end: %v", fr.lastStart())
+		}
+	})
+	t.Run("seek past the end", func(t *testing.T) {
+		fr, s := start(t, 26)
+		end := last(s)
+		if r := media(t, s, 0, end+2); r.Code != http.StatusNotFound {
+			t.Errorf("segment past the end: %d", r.Code)
+		}
+		if got := encoders(fr); slices.Contains(got, "libx264") {
+			t.Errorf("the end of the source moved the session to the processor: %v", got)
+		}
+		if r := media(t, s, 0, end); r.Code != 200 {
+			t.Errorf("last segment after the seek: %d", r.Code)
+		}
+	})
+	t.Run("a failure inside the source still changes encoder", func(t *testing.T) {
+		fr, s := start(t, 10)
+		if r := media(t, s, 0, int(10*time.Second/s.segDur)); r.Code != 200 {
+			t.Fatalf("segment after the swap: %d", r.Code)
+		}
+		if got := encoders(fr); !slices.Contains(got, "libx264") {
+			t.Errorf("no processor fallback: %v", got)
+		}
+	})
 }
 
 func TestDASHHardwareFallsBackToCPU(t *testing.T) {

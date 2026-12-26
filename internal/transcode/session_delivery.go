@@ -399,9 +399,10 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			writeStartError(errInputExhausted)
 			return
 		}
-		if s.endSeg >= 0 && n > s.endSeg && (s.total == 0 || n >= s.total) {
+		if s.endSeg >= 0 && n > s.endSeg && (s.total == 0 || n >= s.total || s.pastReplacementEndLocked(n)) {
 			// A known VOD playlist still listing n is not past the
-			// title. A previous run's window EOF must restart, not 404.
+			// title. A previous run's window EOF must restart, not 404,
+			// unless the segment lies past a shorter replacement source.
 			s.mu.Unlock()
 			http.NotFound(w, r)
 			return

@@ -219,6 +219,41 @@ func TestIntegrationDASHRemuxSeekAndSwap(t *testing.T) {
 	e.m.Stop("dash-remux")
 }
 
+// The replacement ends before the original. FFmpeg started past its end fails
+// on E-AC-3 instead of reporting EOF; the title must end there.
+func TestIntegrationDASHShorterReplacement(t *testing.T) {
+	e := newRealEnv(t, WithoutHWDetection())
+	probe := func(name string, dur int) core.MediaInfo {
+		e.gen(t, name, dur, "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-c:a", "eac3", "-ac", "2")
+		info, err := e.m.Probe(t.Context(), e.url(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *info
+	}
+	long, short := probe("long.mkv", 24), probe("short.mkv", 15)
+	d := core.Decision{Kind: core.DecisionTranscode, Container: ContainerFMP4, VideoCodec: "h264", MaxHeight: 240,
+		BitrateKbps: 1000, AudioCodec: "eac3", AudioCopy: true, AudioStream: 1, SubtitleStream: -1}
+	ds := startDASH(t, e.m, core.HLSRequest{SessionID: "dash-short", InputURL: e.url("long.mkv"), Info: long, Decision: d})
+	dashGet(t, ds, 0, 0)
+	if err := ds.SwapInput(t.Context(), e.url("short.mkv"), short, 4*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	s := ds.(*Session)
+	end := 0
+	for s.segStart(end+1) < short.Duration {
+		end++
+	}
+	// A seek past the end first, then the last segment that exists.
+	if r := media(t, s, 0, end+1); r.Code != http.StatusNotFound {
+		t.Errorf("segment past the end: %d %s", r.Code, r.Body.String())
+	}
+	dashGet(t, ds, 0, end)
+	if r := media(t, s, 0, end+1); r.Code != http.StatusNotFound {
+		t.Errorf("segment past the end after playing to it: %d %s", r.Code, r.Body.String())
+	}
+}
+
 func TestIntegrationDASHTranscodeFromOffset(t *testing.T) {
 	e := newRealEnv(t, WithoutHWDetection())
 	e.gen(t, "t.mkv", 20, "-c:v", "libx264", "-preset", "ultrafast", "-g", "250", "-c:a", "aac", "-ac", "2")

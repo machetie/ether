@@ -696,6 +696,23 @@ func (s *Session) chainOrHoldLocked(r *run) {
 // second is a real short file or a dead source window.
 const emptyRestartCap = 2
 
+// pastReplacementEndLocked reports that segment n starts at or after the end
+// of a source that replaced the original one. The segment list keeps the
+// length of the original, so a shorter replacement leaves segments at the end
+// that no run can produce.
+func (s *Session) pastReplacementEndLocked(n int) bool {
+	return s.replacementInput && !s.liveInput && !s.measuredMKV && !s.measuredArchive &&
+		n > 0 && s.info.Duration > 0 && s.segStart(n) >= s.info.Duration
+}
+
+// replacementEndSegLocked returns the last segment before n that starts
+// inside the replacement source.
+func (s *Session) replacementEndSegLocked(n int) int {
+	for n--; s.pastReplacementEndLocked(n); n-- {
+	}
+	return n
+}
+
 func (s *Session) handleEmptyRestartLocked(r *run) {
 	log := s.log.With("run", r.seq)
 	s.emptyRuns++
@@ -1053,6 +1070,15 @@ func (s *Session) finish(r *run) {
 		}
 		s.log.Info("ffmpeg run", "event", "stop", "reason", why, "run", r.seq, "segment", r.startSeg, "maxDone", r.maxDone, "planEnd", r.planEnd, "playhead", s.lastReq, "err", err)
 	}
+	// Past the end of a shorter replacement there is nothing to read, and a
+	// muxer that waits for a first packet (E-AC-3 in fMP4) exits with an error
+	// instead of a clean EOF. That is the end of the title, not a fault of the
+	// source or the graphics card.
+	if err != nil && r.produced == 0 && !r.stalled && s.pastReplacementEndLocked(r.startSeg) {
+		s.endSeg = s.replacementEndSegLocked(r.startSeg)
+		s.log.Info("ffmpeg finished", "run", r.seq, "lastSegment", s.endSeg, "segment", r.startSeg, "reason", "start is past the end of the replacement source", "err", err)
+		return
+	}
 	headerRecoveryFailed := s.headerFallbackPending != "" && s.headerFallbackPending == s.input
 	if err != nil && !s.liveInput {
 		now := time.Now()
@@ -1184,7 +1210,7 @@ func (s *Session) finish(r *run) {
 			s.emptyRuns = 0
 			s.emptyAt = -1
 			s.lastReal = r.maxDone
-			if s.total > 0 && r.maxDone < s.total-1 {
+			if s.total > 0 && r.maxDone < s.total-1 && !s.pastReplacementEndLocked(r.maxDone+1) {
 				next := r.maxDone + 1
 				if s.clientNearLocked(next) {
 					log.Info("transcode run ended before the title; continuing", "segment", next, "playhead", s.lastReq, "total", s.total)
