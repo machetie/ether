@@ -560,8 +560,52 @@ func TestDASHShorterReplacementEndsTitle(t *testing.T) {
 		if got := encoders(fr); slices.Contains(got, "libx264") {
 			t.Errorf("the end of the source moved the session to the processor: %v", got)
 		}
+		if !s.m.workingHardwareEncoder() {
+			t.Error("the end of the source paused the graphics card for every session")
+		}
 		if r := media(t, s, 0, end); r.Code != 200 {
 			t.Errorf("last segment after the seek: %d", r.Code)
+		}
+	})
+	t.Run("an estimated length does not end the title", func(t *testing.T) {
+		// The source goes on after its estimated end.
+		fr, s := start(t, 1000)
+		fr.mu.Lock()
+		fr.dashEnd = 0
+		fr.mu.Unlock()
+		s.mu.Lock()
+		s.info.DurationEstimated = true
+		s.mu.Unlock()
+		if r := media(t, s, 0, last(s)+2); r.Code != 200 {
+			t.Errorf("segment past the estimate: %d", r.Code)
+		}
+	})
+	t.Run("an empty run past an estimated length spares the encoder", func(t *testing.T) {
+		fr, s := start(t, 26)
+		s.mu.Lock()
+		s.info.DurationEstimated = true
+		s.mu.Unlock()
+		media(t, s, 0, last(s)+2)
+		if got := encoders(fr); slices.Contains(got, "libx264") {
+			t.Errorf("an empty run moved the session to the processor: %v", got)
+		}
+	})
+	t.Run("a longer copy lifts the end", func(t *testing.T) {
+		fr, s := start(t, 26)
+		past := last(s) + 2
+		if r := media(t, s, 0, past); r.Code != http.StatusNotFound {
+			t.Fatalf("segment past the end: %d", r.Code)
+		}
+		fr.mu.Lock()
+		fr.dashEnd = 0
+		fr.mu.Unlock()
+		longer := s.Info()
+		longer.Duration = 40 * time.Second
+		if err := s.SwapInput(t.Context(), "http://127.0.0.1:1/source/c", longer, 24*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if r := media(t, s, 0, past); r.Code != 200 {
+			t.Errorf("segment after the longer copy: %d", r.Code)
 		}
 	})
 	t.Run("a failure inside the source still changes encoder", func(t *testing.T) {

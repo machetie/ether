@@ -720,6 +720,57 @@ func TestSessionMidStreamFailureReported(t *testing.T) {
 	}
 }
 
+// HLS with fMP4 fails the same way as DASH past the end of a shorter copy.
+func TestHLSShorterReplacementEndsTitle(t *testing.T) {
+	fr := newFakeRunner()
+	fr.failStart = func(args []string) (string, bool) {
+		at, _ := strconv.ParseFloat(argValue(args, "-ss"), 64)
+		return "No filtered frames for output stream, trying to initialize anyway.\n[mp4 @ 0x1] Cannot write moov atom before EAC3 packets parsed.",
+			strings.HasSuffix(argValue(args, "-i"), "/b") && at >= 260
+	}
+	m := newTestManager(t, fr, config.Transcode{HWAccel: "auto"})
+	req := transcodeRequest(t, "hls-short")
+	req.Decision.Container = ContainerFMP4
+	req.Info.Duration = 400 * time.Second
+	s := startSession(t, m, req)
+	if r := get(t, s, 0); r.Code != http.StatusOK {
+		t.Fatalf("segment 0: %d", r.Code)
+	}
+	short := req.Info
+	short.Duration = 260 * time.Second
+	if err := s.SwapInput(t.Context(), "http://127.0.0.1:1/source/b", short, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	past := 0
+	for s.segStart(past) < short.Duration {
+		past++
+	}
+	if r := get(t, s, past+1); r.Code != http.StatusNotFound {
+		t.Errorf("segment past the end: %d", r.Code)
+	}
+	if !m.workingHardwareEncoder() {
+		t.Error("the end of the source paused the graphics card for every session")
+	}
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	for _, args := range fr.starts {
+		if argValue(args, "-c:v") == "libx264" {
+			t.Fatal("the end of the source moved the session to the processor")
+		}
+	}
+}
+
+func TestEmptyInputIsNotAnEncoderFailure(t *testing.T) {
+	const empty = "[vo0->#0:0 @ 0x1] No filtered frames for output stream, trying to initialize anyway.\n[mp4 @ 0x1] Cannot write moov atom before EAC3 packets parsed."
+	spec := runSpec{Accel: core.HWAccel{Name: AccelQSV}, Decision: core.Decision{VideoCodec: "h264"}}
+	if looksLikeEncoderFailure(empty, spec) {
+		t.Error("an input without packets counted as an encoder failure")
+	}
+	if !looksLikeEncoderFailure(empty+"\n[h264_qsv @ 0x1] Error initializing the encoder", spec) {
+		t.Error("a real encoder failure was missed")
+	}
+}
+
 func TestSessionSwapInput(t *testing.T) {
 	fr := newFakeRunner()
 	fr.segDelay = 10 * time.Millisecond

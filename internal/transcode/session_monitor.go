@@ -701,6 +701,12 @@ const emptyRestartCap = 2
 // length of the original, so a shorter replacement leaves segments at the end
 // that no run can produce.
 func (s *Session) pastReplacementEndLocked(n int) bool {
+	return s.pastReplacementLengthLocked(n) && !s.info.Estimated && !s.info.DurationEstimated
+}
+
+// pastReplacementLengthLocked is pastReplacementEndLocked for any stated
+// length. An estimate can be too short, so on its own it never ends a title.
+func (s *Session) pastReplacementLengthLocked(n int) bool {
 	return s.replacementInput && !s.liveInput && !s.measuredMKV && !s.measuredArchive &&
 		n > 0 && s.info.Duration > 0 && s.segStart(n) >= s.info.Duration
 }
@@ -1077,6 +1083,13 @@ func (s *Session) finish(r *run) {
 	if err != nil && r.produced == 0 && !r.stalled && s.pastReplacementEndLocked(r.startSeg) {
 		s.endSeg = s.replacementEndSegLocked(r.startSeg)
 		s.log.Info("ffmpeg finished", "run", r.seq, "lastSegment", s.endSeg, "segment", r.startSeg, "reason", "start is past the end of the replacement source", "err", err)
+		return
+	}
+	// Past an estimated length the source may still go on. Only a run that
+	// read no packets counts as an empty one, like a clean exit without output.
+	if err != nil && r.produced == 0 && !r.stalled && s.total > 0 && r.startSeg < s.total &&
+		s.pastReplacementLengthLocked(r.startSeg) && emptyInputMuxFailure(stderr) && !looksLikeEncoderFailure(stderr, r.spec) {
+		s.handleEmptyRestartLocked(r)
 		return
 	}
 	headerRecoveryFailed := s.headerFallbackPending != "" && s.headerFallbackPending == s.input
@@ -1744,6 +1757,16 @@ func encoderStartupOutputError(stderr string) bool {
 
 // looksLikeEncoderFailure tells a hardware encoder/filter failure apart
 // from an input failure, so only the former switches the session to CPU.
+const noFilteredFrames = "no filtered frames for output stream"
+
+// emptyInputMuxFailure reports the fMP4 muxer's error for a run whose input
+// had no packets: it cannot describe E-AC-3 or AC-3 without a first one.
+func emptyInputMuxFailure(stderr string) bool {
+	l := strings.ToLower(stderr)
+	return strings.Contains(l, noFilteredFrames) &&
+		strings.Contains(l, "cannot write moov atom before")
+}
+
 func looksLikeEncoderFailure(stderr string, spec runSpec) bool {
 	if outputWriteFailure(stderr) {
 		return false
@@ -1751,7 +1774,9 @@ func looksLikeEncoderFailure(stderr string, spec runSpec) bool {
 	if strings.TrimSpace(stderr) == "" || (spec.Accel.Name == AccelVAAPI && vaapiVulkanDeviceLost(stderr)) {
 		return true
 	}
-	l := strings.ToLower(stderr)
+	// An input without packets says "No filtered frames"; that is not a filter
+	// or hardware failure. Any other line still counts.
+	l := strings.ReplaceAll(strings.ToLower(stderr), noFilteredFrames, "")
 	enc, _ := videoEncoder(spec.Decision.VideoCodec, spec.Accel, spec.Features)
 	for _, k := range []string{strings.ToLower(enc), "encoder", "hwaccel", "hwupload", "hw_frames", "hardware",
 		"device", "vaapi", "cuda", "nvenc", "qsv", "videotoolbox", "amf", "d3d11", "dxva2", "scale_vt", "tonemap_vaapi", "tonemap_d3d11", "impossible to convert",
